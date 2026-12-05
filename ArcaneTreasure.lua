@@ -678,6 +678,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
 
         local sum, weight = Vector3.zero, 0
         local drawn = {}
+        local targets = {}
         for index, entry in ipairs(result.candidates) do
             if index > MAX_BOXES then
                 break
@@ -700,6 +701,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             sum += part.Position * area
             weight += area
             drawn[#drawn + 1] = part.Position
+            targets[#targets + 1] = {part = part, top = entry.top}
         end
         model.Parent = folder
 
@@ -756,6 +758,8 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             label = label,
             focus = focus,
             points = drawn,
+            targets = targets,
+            index = spot.index,
             title = ("TREASURE %d · %s"):format(spot.index, spot.island),
             relaxed = result.relaxed,
             count = #result.candidates,
@@ -792,9 +796,10 @@ function ArcaneTreasure.Init(Shared, UI, Context)
 
     local miscTab = UI.tabs and UI.tabs["Misc"]
     local statusLabel
+    local tpButton
 
     if miscTab and UI.createSection and UI.createToggle then
-        local section = UI.createSection(miscTab, "Treasure Chart", 380)
+        local section = UI.createSection(miscTab, "Treasure Chart", 412)
         UI.createToggle(
             section,
             "Treasure Chart ESP",
@@ -815,9 +820,21 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         statusLabel.Text = "Chart: turn the ESP on while carrying a Treasure Chart."
         statusLabel.Parent = section
 
+        tpButton = Instance.new("TextButton")
+        tpButton.Size = UDim2.new(1, -20, 0, 26)
+        tpButton.Position = UDim2.fromOffset(10, 114)
+        tpButton.BackgroundColor3 = Color3.fromRGB(34, 110, 62)
+        tpButton.BorderSizePixel = 0
+        tpButton.Text = "TP TO TREASURE (held chart)"
+        tpButton.TextColor3 = Color3.fromRGB(240, 255, 245)
+        tpButton.Font = Enum.Font.GothamBold
+        tpButton.TextSize = 11
+        tpButton.Parent = section
+        Instance.new("UICorner", tpButton).CornerRadius = UDim.new(0, 8)
+
         local scanButton = Instance.new("TextButton")
         scanButton.Size = UDim2.new(1, -262, 0, 24)
-        scanButton.Position = UDim2.fromOffset(10, 114)
+        scanButton.Position = UDim2.fromOffset(10, 146)
         scanButton.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
         scanButton.BorderSizePixel = 0
         scanButton.Text = "SCAN CHART"
@@ -829,7 +846,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
 
         local copyButton = Instance.new("TextButton")
         copyButton.Size = UDim2.fromOffset(70, 24)
-        copyButton.Position = UDim2.new(1, -80, 0, 114)
+        copyButton.Position = UDim2.new(1, -80, 0, 146)
         copyButton.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
         copyButton.BorderSizePixel = 0
         copyButton.Text = "COPY"
@@ -840,7 +857,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         Instance.new("UICorner", copyButton).CornerRadius = UDim.new(0, 6)
 
         local debugBox = Instance.new("TextBox")
-        debugBox.Position = UDim2.fromOffset(8, 146)
+        debugBox.Position = UDim2.fromOffset(8, 178)
         debugBox.Size = UDim2.new(1, -16, 0, 226)
         debugBox.BackgroundColor3 = Color3.fromRGB(8, 8, 11)
         debugBox.BorderSizePixel = 0
@@ -859,7 +876,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
 
         local listenButton = Instance.new("TextButton")
         listenButton.Size = UDim2.fromOffset(82, 24)
-        listenButton.Position = UDim2.new(1, -170, 0, 114)
+        listenButton.Position = UDim2.new(1, -170, 0, 146)
         listenButton.BackgroundColor3 = Color3.fromRGB(38, 70, 48)
         listenButton.BorderSizePixel = 0
         listenButton.Text = "LISTEN 30s"
@@ -871,7 +888,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
 
         local hereButton = Instance.new("TextButton")
         hereButton.Size = UDim2.fromOffset(66, 24)
-        hereButton.Position = UDim2.new(1, -244, 0, 114)
+        hereButton.Position = UDim2.new(1, -244, 0, 146)
         hereButton.BackgroundColor3 = Color3.fromRGB(70, 60, 38)
         hereButton.BorderSizePixel = 0
         hereButton.Text = "HERE"
@@ -1508,8 +1525,9 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         end)
     end
 
+    local statusHoldUntil = 0
     local function setStatus(text)
-        if statusLabel then
+        if statusLabel and os.clock() >= statusHoldUntil then
             statusLabel.Text = text
         end
     end
@@ -1560,6 +1578,94 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             selectedChart = nil
         end
         return selectedChart
+    end
+
+    -- TP: each press lands on the next green part of the held chart,
+    -- spot by spot, so the whole area can be dug in order.
+    local tpState = {chart = nil, step = 0}
+
+    local function landingPosition(target)
+        local part = target.part
+        local base = Vector3.new(part.Position.X, target.top, part.Position.Z)
+        if part:IsDescendantOf(workspace) then
+            local params = RaycastParams.new()
+            params.FilterDescendantsInstances = {Shared.player.Character, folder}
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local hit = workspace:Raycast(base + Vector3.new(0, 60, 0),
+                Vector3.new(0, -140, 0), params)
+            if hit then
+                return hit.Position + Vector3.new(0, 4, 0)
+            end
+        end
+        return base + Vector3.new(0, 6, 0)
+    end
+
+    local function teleportToTreasure()
+        local chart = getSelectedChart()
+        if not chart then
+            return false, "Hold a Treasure Chart first."
+        end
+        if tpState.chart ~= chart then
+            tpState.chart = chart
+            tpState.step = 0
+        end
+
+        -- Sea Chart: one exact spot.
+        local exact = markers[chart]
+        local list = {}
+        if exact then
+            list[1] = {position = exact.zone.Position + Vector3.new(0, 5, 0),
+                label = chart.Name}
+        else
+            local spots = {}
+            for _, data in pairs(spotMarkers) do
+                spots[#spots + 1] = data
+            end
+            table.sort(spots, function(a, b)
+                return a.index < b.index
+            end)
+            for _, data in ipairs(spots) do
+                for number, target in ipairs(data.targets) do
+                    list[#list + 1] = {target = target,
+                        label = ("%s (%d/%d)"):format(data.title, number, #data.targets)}
+                end
+            end
+        end
+        if #list == 0 then
+            return false, "No green area yet. Turn on Treasure Chart ESP and wait a second."
+        end
+
+        tpState.step = tpState.step % #list + 1
+        local entry = list[tpState.step]
+        local character = Shared.player and Shared.player.Character
+        local ok, err = pcall(function()
+            if not character or not character.Parent then
+                error("Character is not ready")
+            end
+            local position = entry.position or landingPosition(entry.target)
+            character:PivotTo(CFrame.new(position))
+        end)
+        if not ok then
+            return false, "TP failed: " .. tostring(err)
+        end
+        return true, "TP: " .. entry.label .. ". Dig here, press TP again for the next part."
+    end
+
+    if tpButton then
+        local busy = false
+        tpButton.Activated:Connect(function()
+            if busy then
+                return
+            end
+            busy = true
+            local ok, message = teleportToTreasure()
+            if statusLabel then
+                statusLabel.Text = message
+                statusHoldUntil = os.clock() + 5
+            end
+            tpButton.Text = ok and "TP NEXT PART" or "TP TO TREASURE (held chart)"
+            busy = false
+        end)
     end
 
     task.spawn(function()
