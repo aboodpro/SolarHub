@@ -798,7 +798,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         UI.createToggle(
             section,
             "Treasure Chart ESP",
-            "Marks your Treasure Chart's dig spot in green with its distance.",
+            "Hold a chart to mark its treasure area in green with the distance.",
             "ArcaneTreasureChartESP",
             32
         )
@@ -1540,6 +1540,28 @@ function ArcaneTreasure.Init(Shared, UI, Context)
     -- Spots that could not be solved are retried every 10 seconds.
     local failedSpots = setmetatable({}, {__mode = "k"})
 
+    -- Only the chart the player holds is solved. It stays selected after
+    -- switching to the shovel, until another chart is held or it is gone.
+    local selectedChart = nil
+
+    local function getSelectedChart()
+        local player = Shared.player
+        local character = player and player.Character
+        if character then
+            for _, child in ipairs(character:GetChildren()) do
+                if isChartTool(child) then
+                    selectedChart = child
+                    break
+                end
+            end
+        end
+        if selectedChart and not (player and selectedChart:IsDescendantOf(player)
+            or character and selectedChart:IsDescendantOf(character)) then
+            selectedChart = nil
+        end
+        return selectedChart
+    end
+
     task.spawn(function()
         while isSessionActive() do
             task.wait(0.5)
@@ -1548,7 +1570,8 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                 destroyAllMarkers()
                 destroyAllSpots()
             else
-                local tools = getChartTools()
+                local held = getSelectedChart()
+                local tools = held and {held} or {}
                 local currentTools, currentSpots = {}, {}
                 local root = getPlayerRoot()
                 local exactCount, spotCount, problems = 0, 0, {}
@@ -1622,9 +1645,12 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                 updateSpotLabels(root)
 
                 if #tools == 0 then
-                    setStatus("Chart: no Treasure Chart in your backpack.")
+                    setStatus(#getChartTools() > 0
+                        and "Chart: hold the Treasure Chart you want in your hand."
+                        or "Chart: no Treasure Chart in your backpack.")
                 else
-                    local text = ("Chart: %d treasure area(s) in green"):format(spotCount)
+                    local text = ("Chart: %s - %d treasure area(s) in green"):format(
+                        held.Name, spotCount)
                     if exactCount > 0 then
                         text ..= (", %d sea chart spot(s)"):format(exactCount)
                     end
