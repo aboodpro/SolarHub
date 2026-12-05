@@ -46,7 +46,7 @@ jobs:
           fi
           echo "Changed files:"; echo "$changed"
 
-          if echo "$changed" | grep -qE '^(Arcane|ArcaneMisc|ArcaneFarming|ArcaneTools|ArcaneWanted|UI)\.lua$'; then
+          if echo "$changed" | grep -qE '^(Arcane|ArcaneMisc|ArcaneFarming|ArcaneTools|ArcaneWanted|ArcaneTreasure|UI)\.lua$'; then
             sed -i -E "s/^local ARCANE_SOURCE_REF = \"[0-9a-f]+\"/local ARCANE_SOURCE_REF = \"$SHA\"/" Loader.lua
           fi
           if echo "$changed" | grep -qE '^MurderMystery2\.lua$'; then
