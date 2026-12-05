@@ -5115,8 +5115,34 @@ function ArcaneMisc.Init(Shared, UI, Context)
             and wantedPosters.bountyRenown[normalizeName(renownType)] == true
     end
 
+    -- In-game the target bar reads "<Name>, the Wanted Criminal": the NPC's
+    -- Attributes.Title StringValue / Head.Overhead.Title label.
+    function wantedPosters.hasWantedTitle(model)
+        local attributes = model:FindFirstChild("Attributes")
+        local titleValue = attributes and attributes:FindFirstChild("Title")
+        if titleValue and titleValue:IsA("StringValue")
+            and normalizeName(titleValue.Value):find("wantedcriminal", 1, true) then
+            return true
+        end
+
+        local head = model:FindFirstChild("Head")
+        local overhead = head and head:FindFirstChild("Overhead")
+        local titleLabel = overhead and overhead:FindFirstChild("Title")
+        if titleLabel and titleLabel:IsA("TextLabel")
+            and normalizeName(titleLabel.Text):find("wantedcriminal", 1, true) then
+            return true
+        end
+
+        local okTitle, attributeTitle = pcall(function()
+            return model:GetAttribute("Title")
+        end)
+        return okTitle
+            and normalizeName(attributeTitle):find("wantedcriminal", 1, true) ~= nil
+    end
+
     function wantedPosters.matches(model)
-        if wantedPosters.hasBountyRenown(model) then
+        if wantedPosters.hasWantedTitle(model)
+            or wantedPosters.hasBountyRenown(model) then
             return true
         end
 
@@ -5642,7 +5668,7 @@ function ArcaneMisc.Init(Shared, UI, Context)
                 .. (folder and tostring(#folder:GetChildren()) or "missing")
         end
 
-        line("WANTED CRIMINAL DEBUG v3")
+        line("WANTED CRIMINAL DEBUG v4")
         line("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
         line("ESP toggle=" .. tostring(Config.ArcaneWantedCriminalESP == true)
             .. " | ESP objects=" .. tostring((function()
@@ -5665,6 +5691,52 @@ function ArcaneMisc.Init(Shared, UI, Context)
         end
         table.sort(renownParts)
         line("NPC RenownType counts: " .. table.concat(renownParts, ", "))
+
+        -- Criminals far from the player live in RS.UnloadEnemies, not Workspace.
+        local rsFolder = game:GetService("ReplicatedStorage"):FindFirstChild("RS")
+        local unloadEnemies = rsFolder and rsFolder:FindFirstChild("UnloadEnemies")
+        local liveWanted, unloadWanted, titled = 0, 0, {}
+        for _, info in ipairs(npcs) do
+            if wantedPosters.hasWantedTitle(info.model) then
+                liveWanted += 1
+            end
+        end
+        if unloadEnemies then
+            for _, model in ipairs(unloadEnemies:GetChildren()) do
+                if model:IsA("Model") then
+                    local attributes = model:FindFirstChild("Attributes")
+                    local titleValue = attributes and attributes:FindFirstChild("Title")
+                    local isWanted = wantedPosters.matches(model)
+                    if isWanted then
+                        unloadWanted += 1
+                    end
+                    if (titleValue and titleValue:IsA("StringValue") and titleValue.Value ~= "")
+                        or isWanted then
+                        titled[#titled + 1] = ("  %s%s | Title=%s | RenownType=%s"):format(
+                            isWanted and "[WANTED] " or "",
+                            model.Name,
+                            titleValue and tostring(titleValue.Value) or "none",
+                            tostring(wantedPosters.getRenownType(model) or "none")
+                        )
+                    end
+                end
+            end
+        end
+        line(("Wanted Criminal title: in Workspace=%d | in RS.UnloadEnemies=%d (UnloadEnemies %s)"):format(
+            liveWanted,
+            unloadWanted,
+            unloadEnemies and (tostring(#unloadEnemies:GetChildren()) .. " children") or "missing"
+        ))
+        if #titled > 0 then
+            line("UNLOADED NPCs WITH A TITLE:")
+            for index, entry in ipairs(titled) do
+                if index > 40 then
+                    line("  ...")
+                    break
+                end
+                line(entry)
+            end
+        end
         line("Wanted poster names: " .. (#wantedPosters.list > 0
             and table.concat(wantedPosters.list, ", ")
             or "none (carry a Wanted Poster or open the Bounty Book)"))
@@ -8836,6 +8908,179 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
     end)
 
 
+    -------------------------------------------------
+    -- UNLOADED WANTED CRIMINALS
+    -------------------------------------------------
+    -- Arcane moves enemies far from the player out of Workspace into
+    -- ReplicatedStorage.RS.UnloadEnemies and brings them back when you get
+    -- close. Show a marker at their stored position so they are visible
+    -- from anywhere, the same way Side Quest NPCs are.
+    ;(function()
+        local markers = {}
+
+        local function destroyMarker(model)
+            local data = markers[model]
+            if not data then
+                return
+            end
+            for _, key in ipairs({"billboard", "highlight", "anchor"}) do
+                if data[key] then
+                    pcall(function()
+                        data[key]:Destroy()
+                    end)
+                end
+            end
+            markers[model] = nil
+        end
+
+        function wantedPosters.destroyUnloadedMarkers()
+            for model in pairs(markers) do
+                destroyMarker(model)
+            end
+        end
+
+        local function getStoredPosition(model)
+            local root = getRoot(model)
+            if root then
+                return root.Position
+            end
+
+            local attributes = model:FindFirstChild("Attributes")
+            local origin = attributes and attributes:FindFirstChild("Origin")
+            if origin and origin:IsA("CFrameValue") then
+                return origin.Value.Position
+            end
+
+            local okPivot, pivot = pcall(function()
+                return model:GetPivot()
+            end)
+            return okPivot and pivot.Position or nil
+        end
+
+        local function getDisplayName(model)
+            local attributes = model:FindFirstChild("Attributes")
+            local displayValue = attributes and attributes:FindFirstChild("DisplayName")
+            if displayValue and displayValue:IsA("StringValue")
+                and displayValue.Value ~= "" then
+                return displayValue.Value
+            end
+            return model.Name
+        end
+
+        local function createMarker(model, position)
+            local anchor = Instance.new("Part")
+            anchor.Name = "SolarWantedCriminalAnchor"
+            markSolarHubVisual(anchor)
+            anchor.Anchored = true
+            anchor.CanCollide = false
+            anchor.CanTouch = false
+            anchor.CanQuery = false
+            anchor.Transparency = 1
+            anchor.Size = Vector3.new(4, 6, 4)
+            anchor.CFrame = CFrame.new(position)
+            anchor.Parent = workspace
+
+            local highlight = Instance.new("Highlight")
+            highlight.Name = "SolarWantedCriminalAnchorHighlight"
+            markSolarHubVisual(highlight)
+            highlight.Adornee = anchor
+            highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            highlight.FillColor = Color3.fromRGB(210, 45, 78)
+            highlight.OutlineColor = Color3.fromRGB(255, 105, 135)
+            highlight.FillTransparency = 0.78
+            highlight.OutlineTransparency = 0
+            highlight.Parent = workspace
+
+            local billboard = Instance.new("BillboardGui")
+            billboard.Name = "SolarWantedCriminalESPInfo"
+            markSolarHubVisual(billboard)
+            billboard.Adornee = anchor
+            billboard.AlwaysOnTop = true
+            billboard.MaxDistance = 0
+            billboard.Size = UDim2.fromOffset(270, 60)
+            billboard.StudsOffset = Vector3.new(0, 4.2, 0)
+            billboard.Parent = Shared.playerGui
+
+            local label = Instance.new("TextLabel")
+            label.BackgroundTransparency = 1
+            label.Size = UDim2.fromScale(1, 1)
+            label.Font = Enum.Font.GothamBold
+            label.TextColor3 = Color3.fromRGB(255, 105, 135)
+            label.TextStrokeTransparency = 0.2
+            label.TextSize = 13
+            label.TextWrapped = true
+            label.Text = "WANTED CRIMINAL"
+            label.Parent = billboard
+
+            markers[model] = {
+                anchor = anchor,
+                highlight = highlight,
+                billboard = billboard,
+                label = label,
+            }
+        end
+
+        task.spawn(function()
+            local scanAccumulator = math.huge
+            while isArcaneSessionActive() do
+                task.wait(0.5)
+
+                if not Config.ArcaneWantedCriminalESP then
+                    wantedPosters.destroyUnloadedMarkers()
+                    scanAccumulator = math.huge
+                else
+                    local rs = game:GetService("ReplicatedStorage"):FindFirstChild("RS")
+                    local unloadEnemies = rs and rs:FindFirstChild("UnloadEnemies")
+
+                    -- Drop markers for criminals that loaded back into
+                    -- Workspace (the live ESP takes over) or were removed.
+                    for model in pairs(markers) do
+                        if not unloadEnemies
+                            or not model:IsDescendantOf(unloadEnemies) then
+                            destroyMarker(model)
+                        end
+                    end
+
+                    scanAccumulator += 0.5
+                    if unloadEnemies and scanAccumulator >= 3 then
+                        scanAccumulator = 0
+                        for _, model in ipairs(unloadEnemies:GetChildren()) do
+                            if model:IsA("Model")
+                                and not markers[model]
+                                and wantedPosters.matches(model) then
+                                local position = getStoredPosition(model)
+                                if position then
+                                    pcall(createMarker, model, position)
+                                end
+                            end
+                        end
+                    end
+
+                    local character = Shared.player and Shared.player.Character
+                    local playerRoot = character
+                        and character:FindFirstChild("HumanoidRootPart")
+                    for model, data in pairs(markers) do
+                        local position = getStoredPosition(model)
+                        if position then
+                            data.anchor.CFrame = CFrame.new(position)
+                        end
+                        local distanceText = "?"
+                        if playerRoot then
+                            distanceText = tostring(math.floor(
+                                (playerRoot.Position - data.anchor.Position).Magnitude
+                            ))
+                        end
+                        data.label.Text = ("WANTED CRIMINAL\n%s\nSTUDS: %s (far)"):format(
+                            getDisplayName(model),
+                            distanceText
+                        )
+                    end
+                end
+            end
+            wantedPosters.destroyUnloadedMarkers()
+        end)
+    end)()
+
     local function cleanupArcaneSession()
         stopAntiAFK()
 
@@ -8866,6 +9111,9 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         end
         table.clear(wantedCriminalCandidates)
         table.clear(wantedCriminalDetectionCache)
+        if wantedPosters.destroyUnloadedMarkers then
+            pcall(wantedPosters.destroyUnloadedMarkers)
+        end
 
         for model in pairs(sideQuestESPObjects) do
             destroySideQuestESP(model)
