@@ -153,6 +153,12 @@ function Arcane.Init(Shared, UI, Modules)
             warn("[Arcane] ArcaneWanted failed: " .. tostring(err))
         end
     end
+    if Modules.Treasure and type(Modules.Treasure.Init) == "function" then
+        local ok, err = pcall(Modules.Treasure.Init, Shared, UI, Context)
+        if not ok then
+            warn("[Arcane] ArcaneTreasure failed: " .. tostring(err))
+        end
+    end
     Modules.Farming.Init(Shared, UI, Context)
 
     if Modules.Tools and type(Modules.Tools.Init) == "function" then

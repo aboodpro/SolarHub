@@ -7,6 +7,7 @@ local CONFIG_KEYS = {
     "ArcaneBossESP",
     "ArcaneWantedCriminalESP",
     "ArcaneWantedCriminalNotify",
+    "ArcaneTreasureChartESP",
     "SolarDeveloperMode",
     "ArcaneBossDebug",
     "ArcaneSideQuestESP",
