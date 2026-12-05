@@ -5092,7 +5092,34 @@ function ArcaneMisc.Init(Shared, UI, Context)
         return wantedPosters.names
     end
 
+    -- Every Arcane NPC carries Data.RenownType ("Neutral" for ordinary
+    -- enemies). Huntable wanted NPCs have bounty-side renown, the same scale
+    -- players use: Lawbreaker < Criminal < Villain (Bounty) vs Fame/Hero.
+    wantedPosters.bountyRenown = {
+        bounty = true, criminal = true, villain = true,
+        lawbreaker = true, wanted = true, negative = true,
+    }
+
+    function wantedPosters.getRenownType(model)
+        local dataFolder = model:FindFirstChild("Data")
+        local renownValue = dataFolder and dataFolder:FindFirstChild("RenownType")
+        if renownValue and renownValue:IsA("StringValue") then
+            return renownValue.Value
+        end
+        return nil
+    end
+
+    function wantedPosters.hasBountyRenown(model)
+        local renownType = wantedPosters.getRenownType(model)
+        return renownType ~= nil
+            and wantedPosters.bountyRenown[normalizeName(renownType)] == true
+    end
+
     function wantedPosters.matches(model)
+        if wantedPosters.hasBountyRenown(model) then
+            return true
+        end
+
         local names = wantedPosters.refresh(false)
         if next(names) == nil then
             return false
@@ -5615,7 +5642,7 @@ function ArcaneMisc.Init(Shared, UI, Context)
                 .. (folder and tostring(#folder:GetChildren()) or "missing")
         end
 
-        line("WANTED CRIMINAL DEBUG v2")
+        line("WANTED CRIMINAL DEBUG v3")
         line("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
         line("ESP toggle=" .. tostring(Config.ArcaneWantedCriminalESP == true)
             .. " | ESP objects=" .. tostring((function()
@@ -5627,6 +5654,17 @@ function ArcaneMisc.Init(Shared, UI, Context)
             end)()))
         line("Workspace folders: " .. table.concat(folderCounts, " | "))
         wantedPosters.refresh(true)
+        local renownTally = {}
+        for _, info in ipairs(npcs) do
+            local renownType = tostring(wantedPosters.getRenownType(info.model) or "none")
+            renownTally[renownType] = (renownTally[renownType] or 0) + 1
+        end
+        local renownParts = {}
+        for renownType, count in pairs(renownTally) do
+            renownParts[#renownParts + 1] = renownType .. "=" .. count
+        end
+        table.sort(renownParts)
+        line("NPC RenownType counts: " .. table.concat(renownParts, ", "))
         line("Wanted poster names: " .. (#wantedPosters.list > 0
             and table.concat(wantedPosters.list, ", ")
             or "none (carry a Wanted Poster or open the Bounty Book)"))
@@ -5666,6 +5704,8 @@ function ArcaneMisc.Init(Shared, UI, Context)
                 or "[npc]"
             local distanceText = info.distance == math.huge and "?"
                 or tostring(math.floor(info.distance))
+            distanceText = distanceText .. " | RenownType="
+                .. tostring(wantedPosters.getRenownType(info.model) or "none")
 
             -- Full detail for detected/suspect NPCs and the 15 nearest others.
             if info.detected or info.suspect or detailed < 15 then
