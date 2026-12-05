@@ -5295,6 +5295,9 @@ function ArcaneMisc.Init(Shared, UI, Context)
     -------------------------------------------------
     -- WANTED CRIMINAL DEBUG
     -------------------------------------------------
+    -- Wrapped in its own function: ArcaneMisc.Init is close to Luau's
+    -- 200-local limit, so new top-level locals here break compilation.
+    ;(function()
     -- Dumps every non-player NPC in the server so we can see whether any
     -- criminal exists and how the game marks it.
 
@@ -5667,6 +5670,7 @@ function ArcaneMisc.Init(Shared, UI, Context)
             end
         end)
     end)
+    end)()
 
     local function destroyChestESP(target)
         local data = chestESPObjects[target]
