@@ -25,6 +25,20 @@ jobs:
           chmod +x "$RUNNER_TEMP/luau/"*
           echo "$RUNNER_TEMP/luau" >> "$GITHUB_PATH"
 
+      - name: Self-test (the check must reject broken code)
+        run: |
+          printf 'local x = (\n' > selftest-syntax.lua
+          python3 -c "print('local function f()'); [print(f'local v{i} = {i}') for i in range(205)]; print('end')" > selftest-locals.lua
+          for file in selftest-syntax.lua selftest-locals.lua; do
+            if luau-compile --binary "$file" > /dev/null 2> selftest-errors.txt \
+              && [ ! -s selftest-errors.txt ]; then
+              echo "::error::Self-test failed: $file compiled but should not have"
+              exit 1
+            fi
+            echo "Rejected as expected: $file -> $(head -c 200 selftest-errors.txt)"
+          done
+          rm -f selftest-*.lua selftest-errors.txt
+
       - name: Compile all Lua files
         run: |
           failed=0
