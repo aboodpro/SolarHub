@@ -1,8 +1,9 @@
 name: Luau compile check
 
-# Compiles every Lua file with the Luau compiler Roblox uses, so syntax
-# errors and limits such as "Out of local registers" (more than 200 locals
-# in one function) fail here instead of breaking the script for players.
+# Compiles every Lua file with the Luau compiler so syntax errors fail here
+# instead of breaking the script for players. The official compiler accepts
+# more locals per function than the script executor does, so a separate step
+# keeps each module's Init function under the limit that broke loading.
 
 on:
   push:
@@ -27,21 +28,24 @@ jobs:
           chmod +x "$RUNNER_TEMP/luau/"*
           echo "$RUNNER_TEMP/luau" >> "$GITHUB_PATH"
 
-      - name: Self-test (the check must reject broken code)
+      - name: Self-test (the checks must reject broken code)
         run: |
           printf 'local x = (\n' > selftest-syntax.lua
+          if luau-compile --binary selftest-syntax.lua > /dev/null 2> selftest-errors.txt \
+            && [ ! -s selftest-errors.txt ]; then
+            echo "::error::Self-test failed: a syntax error compiled"; exit 1
+          fi
           # Commit 7614a7b is the ArcaneMisc.lua that stopped the Arcane
-          # script from loading for players; the check must catch it.
+          # script from loading in the executor (205 locals in Init).
           git show 7614a7b610a599488af01fb4b3ff2a7808f8831b:ArcaneMisc.lua > selftest-arcane-7614a7b.lua
-          for file in selftest-syntax.lua selftest-arcane-7614a7b.lua; do
-            if luau-compile --binary "$file" > /dev/null 2> selftest-errors.txt \
-              && [ ! -s selftest-errors.txt ]; then
-              echo "::warning::Self-test: $file compiled but was expected to fail"
-            else
-              echo "Rejected as expected: $file -> $(head -c 300 selftest-errors.txt)"
-            fi
-          done
+          if python3 .github/scripts/count_init_locals.py selftest-arcane-7614a7b.lua > /dev/null; then
+            echo "::error::Self-test failed: the local-count check accepted 7614a7b"; exit 1
+          fi
+          echo "Self-tests passed: syntax error and 7614a7b were both rejected."
           rm -f selftest-*.lua selftest-errors.txt
+
+      - name: Check Init local counts (executor limit)
+        run: python3 .github/scripts/count_init_locals.py $(git ls-files '*.lua')
 
       - name: Compile all Lua files
         run: |

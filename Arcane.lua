@@ -66,10 +66,67 @@ function Arcane.Init(Shared, UI, Modules)
         end
     end
 
+    -- Roblox renders at most 31 Highlights at once and silently drops the
+    -- rest. Every ESP registers its Highlights here; the nearest ones stay
+    -- enabled and the rest are switched off until they come into range,
+    -- leaving a few slots for the game's own Highlights.
+    local HIGHLIGHT_BUDGET = 28
+    local trackedHighlights = setmetatable({}, {__mode = "k"})
+
+    local function trackHighlight(highlight)
+        if typeof(highlight) == "Instance" and highlight:IsA("Highlight") then
+            trackedHighlights[highlight] = true
+        end
+    end
+
+    task.spawn(function()
+        local Players = game:GetService("Players")
+        while isSessionActive() do
+            task.wait(1)
+
+            local player = Players.LocalPlayer
+            local character = player and player.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local entries = {}
+
+            for highlight in pairs(trackedHighlights) do
+                if not highlight.Parent then
+                    trackedHighlights[highlight] = nil
+                elseif highlight.Adornee then
+                    local adornee = highlight.Adornee
+                    local ok, position = pcall(function()
+                        if adornee:IsA("BasePart") then
+                            return adornee.Position
+                        end
+                        return adornee:GetPivot().Position
+                    end)
+                    local distance = (ok and root and position)
+                        and (root.Position - position).Magnitude
+                        or math.huge
+                    entries[#entries + 1] = {highlight = highlight, distance = distance}
+                end
+            end
+
+            if #entries > HIGHLIGHT_BUDGET then
+                table.sort(entries, function(a, b)
+                    return a.distance < b.distance
+                end)
+            end
+
+            for index, entry in ipairs(entries) do
+                local shouldShow = index <= HIGHLIGHT_BUDGET
+                if entry.highlight.Enabled ~= shouldShow then
+                    entry.highlight.Enabled = shouldShow
+                end
+            end
+        end
+    end)
+
     local Context = {
         sessionId = arcaneSessionId,
         isSessionActive = isSessionActive,
         registerCleanup = registerCleanup,
+        trackHighlight = trackHighlight,
     }
 
     if type(getgenv) == "function" then

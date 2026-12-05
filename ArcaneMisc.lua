@@ -4049,8 +4049,12 @@ function ArcaneMisc.Init(Shared, UI, Context)
         local bestOwnerScore = 0
         local bestDistance = math.huge
 
-        for _, object in ipairs(workspace:GetDescendants()) do
-            if object:IsA("Model") and isBoatLikeModel(object) then
+        -- Yield while walking Workspace so the search never freezes a frame.
+        for index, object in ipairs(workspace:GetDescendants()) do
+            if index % 600 == 0 then
+                task.wait()
+            end
+            if object.Parent and object:IsA("Model") and isBoatLikeModel(object) then
                 local ownerScore = getBoatOwnerEvidenceScore(object)
                 if ownerScore > 0 then
                     local root = getOwnedBoatRoot(object)
@@ -4159,21 +4163,26 @@ function ArcaneMisc.Init(Shared, UI, Context)
             end
 
             if not ownedBoatCache and os.clock() >= boatNextScanAt then
-                boatNextScanAt = os.clock() + 4.5
-                local ok, boat = pcall(function()
-                    local found = findMyBoat()
-                    return found
-                end)
+                -- Search in the background: a full Workspace walk inside
+                -- Heartbeat caused a hitch every few seconds.
+                boatNextScanAt = math.huge
+                task.spawn(function()
+                    local ok, boat = pcall(function()
+                        local found = findMyBoat()
+                        return found
+                    end)
 
-                if ok and boat then
-                    ownedBoatCache = boat
-                    setBoatStatus("Speed control found your boat: " .. boat.Name, false)
-                else
-                    setBoatStatus(
-                        "Speed control ON, but no ownership-verified boat is available.",
-                        true
-                    )
-                end
+                    if ok and boat then
+                        ownedBoatCache = boat
+                        setBoatStatus("Speed control found your boat: " .. boat.Name, false)
+                    else
+                        setBoatStatus(
+                            "Speed control ON, but no ownership-verified boat is available.",
+                            true
+                        )
+                    end
+                    boatNextScanAt = os.clock() + 4.5
+                end)
             end
         end
 
@@ -5155,6 +5164,7 @@ local function createChestESP(target)
         local chestDisplayName = CHEST_DISPLAY_NAMES[chestType] or "Other Chest"
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarChestESP"
         markSolarHubVisual(highlight)
         highlight.Adornee = target
@@ -6528,6 +6538,7 @@ scanAllWorkspaceChests = function()
         end
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarSideQuestESP"
         markSolarHubVisual(highlight)
         highlight.Adornee = model
@@ -6687,6 +6698,7 @@ scanAllWorkspaceChests = function()
         label.Parent = billboard
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarSideQuestVirtualHighlight"
         markSolarHubVisual(highlight)
         highlight.Adornee = anchor
@@ -6756,6 +6768,7 @@ scanAllWorkspaceChests = function()
         label.Parent = billboard
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarSideQuestLocationHighlight"
         markSolarHubVisual(highlight)
         highlight.Adornee = anchor
@@ -7062,8 +7075,14 @@ scanAllWorkspaceChests = function()
         -- values are the actual NPC spawn CFrames, even without a Humanoid.
         scanWorkspaceNPCRecords()
 
-        -- Keep the older registry scan as a secondary source.
-        scanSideQuestLocationRegistry()
+        -- Keep the older registry scan as a secondary source. NPCLocations
+        -- changes are already handled by its DescendantAdded/Removing
+        -- listeners, so the periodic walk only runs every 15 seconds.
+        local now = os.clock()
+        if now - (Shared.ArcaneSideQuestRegistryScanAt or -math.huge) >= 15 then
+            Shared.ArcaneSideQuestRegistryScanAt = now
+            scanSideQuestLocationRegistry()
+        end
     end
 
     local function markBossDead(model, bossName)
@@ -7122,6 +7141,7 @@ scanAllWorkspaceChests = function()
         end
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarBossESP"
         markSolarHubVisual(highlight)
         highlight.Adornee = model
