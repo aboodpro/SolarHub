@@ -5292,6 +5292,382 @@ function ArcaneMisc.Init(Shared, UI, Context)
         }
     end
 
+    -------------------------------------------------
+    -- WANTED CRIMINAL DEBUG
+    -------------------------------------------------
+    -- Dumps every non-player NPC in the server so we can see whether any
+    -- criminal exists and how the game marks it.
+
+    local WANTED_DEBUG_KEYWORDS = {
+        "crim", "wanted", "bounty", "notor", "rival",
+        "outlaw", "jail", "arrest", "prison", "villain",
+    }
+
+    local function findWantedDebugKeyword(value)
+        local lowered = tostring(value or ""):lower()
+        for _, keyword in ipairs(WANTED_DEBUG_KEYWORDS) do
+            if lowered:find(keyword, 1, true) then
+                return keyword
+            end
+        end
+        return nil
+    end
+
+    local function shortValue(value)
+        local text = tostring(value)
+        if #text > 80 then
+            text = text:sub(1, 80) .. "..."
+        end
+        return (text:gsub("\n", " "))
+    end
+
+    local function collectNPCDebugInfo(model, playerRoot, adorneeGuis)
+        local info = {
+            model = model,
+            path = model:GetFullName(),
+            lines = {},
+            suspect = nil,
+            distance = math.huge,
+        }
+
+        local function note(line, value)
+            info.lines[#info.lines + 1] = line
+            if not info.suspect then
+                info.suspect = findWantedDebugKeyword(value or line)
+            end
+        end
+
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        local root = getRoot(model)
+        if root and playerRoot then
+            info.distance = (playerRoot.Position - root.Position).Magnitude
+        end
+
+        info.suspect = findWantedDebugKeyword(model.Name)
+        if humanoid then
+            note("  Humanoid.DisplayName = " .. shortValue(humanoid.DisplayName), humanoid.DisplayName)
+            note(("  HP = %d/%d"):format(
+                math.floor(humanoid.Health), math.floor(humanoid.MaxHealth)), "")
+        end
+
+        local function addAttributes(object, prefix)
+            local ok, attributes = pcall(function()
+                return object:GetAttributes()
+            end)
+            if ok and type(attributes) == "table" then
+                for key, value in pairs(attributes) do
+                    note(("  %sAttr %s = %s"):format(prefix, tostring(key), shortValue(value)),
+                        tostring(key) .. " " .. tostring(value))
+                end
+            end
+        end
+
+        addAttributes(model, "")
+        if humanoid then
+            addAttributes(humanoid, "Humanoid.")
+        end
+
+        local okTags, tags = pcall(function()
+            return game:GetService("CollectionService"):GetTags(model)
+        end)
+        if okTags and type(tags) == "table" and #tags > 0 then
+            note("  Tags = " .. table.concat(tags, ", "), table.concat(tags, " "))
+        end
+
+        for _, descendant in ipairs(model:GetDescendants()) do
+            if not isOwnSolarVisual(descendant) then
+                if descendant:IsA("ValueBase") then
+                    local okValue, value = pcall(function()
+                        return descendant.Value
+                    end)
+                    note(("  %s %s = %s"):format(
+                        descendant.ClassName,
+                        descendant:GetFullName():sub(#info.path + 2),
+                        okValue and shortValue(value) or "?"
+                    ), descendant.Name .. " " .. tostring(value))
+                elseif descendant:IsA("TextLabel")
+                    or descendant:IsA("TextButton")
+                    or descendant:IsA("TextBox") then
+                    if descendant.Text ~= "" then
+                        note(("  Text %s = %s"):format(
+                            descendant:GetFullName():sub(#info.path + 2),
+                            shortValue(descendant.Text)
+                        ), descendant.Text)
+                    end
+                elseif descendant:IsA("Model") or descendant:IsA("Folder") then
+                    if findWantedDebugKeyword(descendant.Name) then
+                        note("  Child " .. descendant.ClassName .. " " .. descendant.Name, descendant.Name)
+                    end
+                end
+                addAttributes(descendant, descendant.Name .. ".")
+            end
+        end
+
+        for _, gui in ipairs(adorneeGuis[model] or {}) do
+            for _, descendant in ipairs(gui:GetDescendants()) do
+                if (descendant:IsA("TextLabel") or descendant:IsA("TextButton"))
+                    and descendant.Text ~= "" then
+                    note("  PlayerGui overhead = " .. shortValue(descendant.Text), descendant.Text)
+                end
+            end
+        end
+
+        local parent = model.Parent
+        while parent and parent ~= workspace do
+            if findWantedDebugKeyword(parent.Name) then
+                info.suspect = info.suspect or findWantedDebugKeyword(parent.Name)
+            end
+            parent = parent.Parent
+        end
+
+        return info
+    end
+
+    local function runWantedCriminalDebug(setText)
+        local Players = game:GetService("Players")
+        local out = {}
+        local function line(text)
+            out[#out + 1] = tostring(text)
+        end
+
+        setText("Scanning NPCs... please wait")
+
+        local character = Shared.player and Shared.player.Character
+        local playerRoot = character and character:FindFirstChild("HumanoidRootPart")
+
+        -- Overhead GUIs that live in PlayerGui and point at an NPC.
+        local adorneeGuis = {}
+        local playerGuiHits = {}
+        if Shared.playerGui then
+            for _, gui in ipairs(Shared.playerGui:GetDescendants()) do
+                if gui:IsA("BillboardGui") and gui.Adornee
+                    and not isOwnSolarVisual(gui) then
+                    local adornee = gui.Adornee
+                    local owner = adornee:IsA("Model") and adornee
+                        or adornee:FindFirstAncestorOfClass("Model")
+                    if owner then
+                        adorneeGuis[owner] = adorneeGuis[owner] or {}
+                        table.insert(adorneeGuis[owner], gui)
+                    end
+                elseif (gui:IsA("TextLabel") or gui:IsA("TextButton"))
+                    and not isOwnSolarVisual(gui)
+                    and findWantedDebugKeyword(gui.Text)
+                    and #playerGuiHits < 30 then
+                    playerGuiHits[#playerGuiHits + 1] =
+                        gui:GetFullName() .. " = " .. shortValue(gui.Text)
+                end
+            end
+        end
+
+        local npcs = {}
+        local descendants = workspace:GetDescendants()
+        for index, instance in ipairs(descendants) do
+            if instance:IsA("Model")
+                and instance:FindFirstChildOfClass("Humanoid")
+                and not Players:GetPlayerFromCharacter(instance)
+                and not isOwnSolarVisual(instance) then
+                local ok, info = pcall(collectNPCDebugInfo, instance, playerRoot, adorneeGuis)
+                if ok then
+                    local okDetect, detected = pcall(isWantedCriminalModel, instance)
+                    info.detected = okDetect and detected == true
+                    npcs[#npcs + 1] = info
+                end
+            end
+            if index % 400 == 0 then
+                task.wait()
+            end
+        end
+
+        table.sort(npcs, function(a, b)
+            local aRank = (a.detected and 0) or (a.suspect and 1) or 2
+            local bRank = (b.detected and 0) or (b.suspect and 1) or 2
+            if aRank ~= bRank then
+                return aRank < bRank
+            end
+            return a.distance < b.distance
+        end)
+
+        local detectedCount, suspectCount = 0, 0
+        for _, info in ipairs(npcs) do
+            if info.detected then
+                detectedCount += 1
+            elseif info.suspect then
+                suspectCount += 1
+            end
+        end
+
+        local folderCounts = {}
+        for _, name in ipairs({"NPCs", "Enemies"}) do
+            local folder = workspace:FindFirstChild(name)
+            folderCounts[#folderCounts + 1] = name .. "="
+                .. (folder and tostring(#folder:GetChildren()) or "missing")
+        end
+
+        line("WANTED CRIMINAL DEBUG v1")
+        line("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
+        line("ESP toggle=" .. tostring(Config.ArcaneWantedCriminalESP == true)
+            .. " | ESP objects=" .. tostring((function()
+                local count = 0
+                for _ in pairs(wantedCriminalESPObjects) do
+                    count += 1
+                end
+                return count
+            end)()))
+        line("Workspace folders: " .. table.concat(folderCounts, " | "))
+        line(("NPC models found: %d | ESP detected: %d | Keyword suspects: %d"):format(
+            #npcs, detectedCount, suspectCount))
+        line("")
+
+        if #playerGuiHits > 0 then
+            line("PLAYERGUI TEXT WITH CRIMINAL KEYWORDS:")
+            for _, hit in ipairs(playerGuiHits) do
+                line("  " .. hit)
+            end
+            line("")
+        end
+
+        local rsHits = {}
+        for _, instance in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+            if #rsHits >= 40 then
+                break
+            end
+            if findWantedDebugKeyword(instance.Name) then
+                rsHits[#rsHits + 1] = instance.ClassName .. " " .. instance:GetFullName()
+            end
+        end
+        if #rsHits > 0 then
+            line("REPLICATEDSTORAGE NAMES WITH CRIMINAL KEYWORDS:")
+            for _, hit in ipairs(rsHits) do
+                line("  " .. hit)
+            end
+            line("")
+        end
+
+        local detailed = 0
+        for _, info in ipairs(npcs) do
+            local tag = info.detected and "[ESP DETECTED]"
+                or info.suspect and ("[SUSPECT: " .. info.suspect .. "]")
+                or "[npc]"
+            local distanceText = info.distance == math.huge and "?"
+                or tostring(math.floor(info.distance))
+
+            -- Full detail for detected/suspect NPCs and the 15 nearest others.
+            if info.detected or info.suspect or detailed < 15 then
+                if not info.detected and not info.suspect then
+                    detailed += 1
+                end
+                line(("%s %s | dist=%s"):format(tag, info.path, distanceText))
+                for _, detail in ipairs(info.lines) do
+                    line(detail)
+                end
+                line("")
+            else
+                line(("%s %s | dist=%s"):format(tag, info.path, distanceText))
+            end
+        end
+
+        if #npcs == 0 then
+            line("No NPC models with a Humanoid were found in Workspace.")
+        end
+
+        setText(table.concat(out, "\n"))
+    end
+
+    local wantedDebugSection = UI.createSection(
+        miscTab,
+        "Wanted Criminal Debug",
+        230
+    )
+
+    local wantedDebugButton = Instance.new("TextButton")
+    wantedDebugButton.Size = UDim2.new(1, -96, 0, 24)
+    wantedDebugButton.Position = UDim2.fromOffset(10, 40)
+    wantedDebugButton.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+    wantedDebugButton.BorderSizePixel = 0
+    wantedDebugButton.Text = "SCAN NPCs (WANTED DEBUG)"
+    wantedDebugButton.TextColor3 = Color3.fromRGB(235, 235, 240)
+    wantedDebugButton.Font = Enum.Font.GothamBold
+    wantedDebugButton.TextSize = 10
+    wantedDebugButton.Parent = wantedDebugSection
+    Instance.new("UICorner", wantedDebugButton).CornerRadius = UDim.new(0, 8)
+
+    local wantedCopyButton = Instance.new("TextButton")
+    wantedCopyButton.Size = UDim2.fromOffset(70, 24)
+    wantedCopyButton.Position = UDim2.new(1, -80, 0, 40)
+    wantedCopyButton.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+    wantedCopyButton.BorderSizePixel = 0
+    wantedCopyButton.Text = "COPY"
+    wantedCopyButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    wantedCopyButton.Font = Enum.Font.GothamBold
+    wantedCopyButton.TextSize = 9
+    wantedCopyButton.Parent = wantedDebugSection
+    Instance.new("UICorner", wantedCopyButton).CornerRadius = UDim.new(0, 6)
+
+    local wantedDebugBox = Instance.new("TextBox")
+    wantedDebugBox.Position = UDim2.fromOffset(8, 72)
+    wantedDebugBox.Size = UDim2.new(1, -16, 0, 150)
+    wantedDebugBox.BackgroundColor3 = Color3.fromRGB(8, 8, 11)
+    wantedDebugBox.BorderSizePixel = 0
+    wantedDebugBox.ClearTextOnFocus = false
+    wantedDebugBox.MultiLine = true
+    wantedDebugBox.TextEditable = false
+    wantedDebugBox.TextWrapped = false
+    wantedDebugBox.TextXAlignment = Enum.TextXAlignment.Left
+    wantedDebugBox.TextYAlignment = Enum.TextYAlignment.Top
+    wantedDebugBox.Font = Enum.Font.Code
+    wantedDebugBox.TextSize = 9
+    wantedDebugBox.TextColor3 = Color3.fromRGB(220, 220, 225)
+    wantedDebugBox.Text = "Stand near a criminal (if any), press SCAN, then COPY."
+    wantedDebugBox.Parent = wantedDebugSection
+    Instance.new("UICorner", wantedDebugBox).CornerRadius = UDim.new(0, 7)
+
+    local lastWantedDebugText = wantedDebugBox.Text
+    local function setWantedDebugText(text)
+        lastWantedDebugText = tostring(text)
+        if #lastWantedDebugText > 150000 then
+            wantedDebugBox.Text = lastWantedDebugText:sub(1, 150000)
+                .. "\n\n[DISPLAY SHORTENED: press COPY for the full report]"
+        else
+            wantedDebugBox.Text = lastWantedDebugText
+        end
+    end
+
+    local wantedDebugRunning = false
+    wantedDebugButton.Activated:Connect(function()
+        if wantedDebugRunning then
+            return
+        end
+        wantedDebugRunning = true
+        wantedDebugButton.Text = "SCANNING..."
+
+        task.spawn(function()
+            local ok, err = xpcall(runWantedCriminalDebug, debug.traceback, setWantedDebugText)
+            if not ok then
+                setWantedDebugText("WANTED DEBUG ERROR\n" .. tostring(err))
+            end
+            wantedDebugRunning = false
+            if wantedDebugButton.Parent then
+                wantedDebugButton.Text = "SCAN NPCs (WANTED DEBUG)"
+            end
+        end)
+    end)
+
+    wantedCopyButton.Activated:Connect(function()
+        local success = false
+        if type(setclipboard) == "function" then
+            success = pcall(setclipboard, lastWantedDebugText)
+        elseif type(toclipboard) == "function" then
+            success = pcall(toclipboard, lastWantedDebugText)
+        end
+
+        wantedCopyButton.Text = success and "COPIED" or "COPY FAIL"
+        task.delay(1.2, function()
+            if wantedCopyButton.Parent then
+                wantedCopyButton.Text = "COPY"
+            end
+        end)
+    end)
+
     local function destroyChestESP(target)
         local data = chestESPObjects[target]
 
