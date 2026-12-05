@@ -354,6 +354,51 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         return spots
     end
 
+    local function splitOptions(text)
+        local options = {}
+        local rest = tostring(text or "")
+        while true do
+            local first, last = rest:lower():find("%s+or%s+")
+            if not first then
+                break
+            end
+            options[#options + 1] = rest:sub(1, first - 1)
+            rest = rest:sub(last + 1)
+        end
+        options[#options + 1] = rest
+        return options
+    end
+
+    -- Spots are revealed in order: the game adds Text2 only after Text1
+    -- is dug, and so on. The current spot is the last one revealed.
+    -- Mythical charts can say "[island] or [island]" (and the same for
+    -- direction), so each option becomes its own area.
+    function solver.activeSpots(tool)
+        local spots = solver.readChartSpots(tool)
+        local current = spots[#spots]
+        if not current then
+            return {}, 0
+        end
+        local islands = splitOptions(current.island)
+        local directions = splitOptions(current.direction)
+        local list = {}
+        for _, island in ipairs(islands) do
+            for _, direction in ipairs(directions) do
+                local multiple = #islands > 1 or #directions > 1
+                list[#list + 1] = {
+                    index = current.index,
+                    value = current.value,
+                    text = current.text,
+                    island = island,
+                    direction = direction,
+                    option = multiple and (" (or: " .. direction .. ")") or nil,
+                    key = table.concat({current.index, island, direction, current.text}, "|"),
+                }
+            end
+        end
+        return list, #spots
+    end
+
     function solver.islandRoots()
         local roots = {}
         local map = workspace:FindFirstChild("Map")
@@ -750,7 +795,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         label.TextWrapped = true
         label.Parent = billboard
 
-        spotMarkers[spot.value] = {
+        spotMarkers[spot.key] = {
             text = spot.text,
             model = model,
             highlight = highlight,
@@ -760,7 +805,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             points = drawn,
             targets = targets,
             index = spot.index,
-            title = ("TREASURE %d · %s"):format(spot.index, spot.island),
+            title = ("TREASURE SPOT %d · %s%s"):format(spot.index, spot.island, spot.option or ""),
             relaxed = result.relaxed,
             count = #result.candidates,
         }
@@ -1018,8 +1063,14 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             local northVector, northSource = solver.northVector()
             line(("SOLVER (north = %s from %s):"):format(tostring(northVector), northSource))
             for _, tool in ipairs(getChartTools()) do
-                for _, spot in ipairs(solver.readChartSpots(tool)) do
-                    line(("  SPOT %d island=%s dir=%s"):format(spot.index, spot.island, spot.direction))
+                local allSpots = solver.readChartSpots(tool)
+                for _, spot in ipairs(allSpots) do
+                    line(("  SPOT %d (%s) island=%s dir=%s"):format(spot.index,
+                        spot.index == #allSpots and "CURRENT" or "done",
+                        spot.island, spot.direction))
+                end
+                for _, spot in ipairs((solver.activeSpots(tool))) do
+                    line(("  SOLVING SPOT %d island=%s dir=%s"):format(spot.index, spot.island, spot.direction))
                     line("    text: " .. spot.text)
                     local clue = solver.parseClue(spot.text)
                     local function keys(set)
@@ -1370,6 +1421,16 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                 watch(tool.DescendantAdded, function(object)
                     add("CHART+ " .. object:GetFullName() .. " : " .. object.ClassName)
                 end)
+                watch(tool.DescendantRemoving, function(object)
+                    add("CHART- " .. object:GetFullName() .. " : " .. object.ClassName)
+                end)
+                for _, object in ipairs(tool:GetDescendants()) do
+                    if object:IsA("ValueBase") then
+                        watch(object.Changed, function()
+                            add("CHART VALUE " .. object:GetFullName() .. " = " .. describeValue(object))
+                        end)
+                    end
+                end
                 watch(tool.Activated, function()
                     add("CHART USED (Activated) " .. tool.Name)
                 end)
@@ -1498,7 +1559,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                     root and root.Position.X or 0, root and root.Position.Y or 0,
                     root and root.Position.Z or 0)
                 for _, tool in ipairs(getChartTools()) do
-                    for _, spot in ipairs(solver.readChartSpots(tool)) do
+                    for _, spot in ipairs((solver.activeSpots(tool))) do
                         local ok, text = pcall(solver.describeHere, spot)
                         hereLines[#hereLines + 1] = ok and text or ("  error " .. tostring(text))
                     end
@@ -1556,7 +1617,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
     end
 
     -- Spots that could not be solved are retried every 10 seconds.
-    local failedSpots = setmetatable({}, {__mode = "k"})
+    local failedSpots = {}
 
     -- Only the chart the player holds is solved. It stays selected after
     -- switching to the shovel, until another chart is held or it is gone.
@@ -1635,6 +1696,12 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             return false, "No green area yet. Turn on Treasure Chart ESP and wait a second."
         end
 
+        -- A new spot (the previous one was dug) starts from its first part.
+        local signature = (list[1].label or "") .. "#" .. #list
+        if tpState.signature ~= signature then
+            tpState.signature = signature
+            tpState.step = 0
+        end
         tpState.step = tpState.step % #list + 1
         local entry = list[tpState.step]
         local character = Shared.player and Shared.player.Character
@@ -1681,6 +1748,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                 local currentTools, currentSpots = {}, {}
                 local root = getPlayerRoot()
                 local exactCount, spotCount, problems = 0, 0, {}
+                local spotTotal, currentSpotIndex = 0, nil
 
                 for _, tool in ipairs(tools) do
                     currentTools[tool] = true
@@ -1702,16 +1770,14 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                         end
                     else
                         destroyMarker(tool)
-                        for _, spot in ipairs(solver.readChartSpots(tool)) do
-                            currentSpots[spot.value] = true
-                            local data = spotMarkers[spot.value]
-                            if data and data.text ~= spot.text then
-                                destroySpot(spot.value)
-                                data = nil
-                            end
-                            local failed = failedSpots[spot.value]
-                            if failed and (failed.text ~= spot.text or os.clock() - failed.at > 10) then
-                                failedSpots[spot.value] = nil
+                        local active
+                        active, spotTotal = solver.activeSpots(tool)
+                        for _, spot in ipairs(active) do
+                            currentSpots[spot.key] = true
+                            local data = spotMarkers[spot.key]
+                            local failed = failedSpots[spot.key]
+                            if failed and os.clock() - failed.at > 10 then
+                                failedSpots[spot.key] = nil
                                 failed = nil
                             end
                             if not data and failed then
@@ -1725,14 +1791,15 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                                     local message = ("%d %s: %s"):format(spot.index,
                                         spot.island, solved and result and result.reason
                                             or tostring(result))
-                                    failedSpots[spot.value] = {
-                                        text = spot.text, at = os.clock(), message = message,
+                                    failedSpots[spot.key] = {
+                                        at = os.clock(), message = message,
                                     }
                                     problems[#problems + 1] = message
                                 end
                             end
-                            if spotMarkers[spot.value] then
+                            if spotMarkers[spot.key] then
                                 spotCount += 1
+                                currentSpotIndex = spot.index
                             end
                         end
                     end
@@ -1755,8 +1822,10 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                         and "Chart: hold the Treasure Chart you want in your hand."
                         or "Chart: no Treasure Chart in your backpack.")
                 else
-                    local text = ("Chart: %s - %d treasure area(s) in green"):format(
-                        held.Name, spotCount)
+                    local text = currentSpotIndex
+                        and ("Chart: %s - spot %d (revealed %d) in green"):format(
+                            held.Name, currentSpotIndex, spotTotal)
+                        or ("Chart: %s"):format(held.Name)
                     if exactCount > 0 then
                         text ..= (", %d sea chart spot(s)"):format(exactCount)
                     end
