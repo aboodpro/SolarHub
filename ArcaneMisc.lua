@@ -3202,6 +3202,24 @@ function ArcaneMisc.Init(Shared, UI, Context)
     end
 
     local isArcaneSessionActive = Context.isSessionActive
+
+    -- Game-wide signal connections (Workspace, CollectionService, folders)
+    -- outlive this session unless disconnected, and every re-run of the
+    -- script would add another copy. Track them and disconnect on cleanup.
+    local connectionTracker = {list = {}}
+    function connectionTracker.connect(signal, callback)
+        local connection = signal:Connect(callback)
+        table.insert(connectionTracker.list, connection)
+        return connection
+    end
+    function connectionTracker.disconnectAll()
+        for _, connection in ipairs(connectionTracker.list) do
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
+        table.clear(connectionTracker.list)
+    end
     local Config = Shared.Config
     local tabs = UI.tabs or {}
     local tabButtons = UI.tabButtons or {}
@@ -5577,7 +5595,7 @@ local function createChestESP(target)
     end
 
     local replicatedStorageForStaticChests = game:GetService("ReplicatedStorage")
-    replicatedStorageForStaticChests.DescendantAdded:Connect(function(instance)
+    connectionTracker.connect(replicatedStorageForStaticChests.DescendantAdded, function(instance)
         task.defer(function()
             if not instance or not instance.Parent then
                 return
@@ -5927,7 +5945,7 @@ end
 
 local proximityPromptService = game:GetService("ProximityPromptService")
 
-    proximityPromptService.PromptTriggered:Connect(function(prompt, player)
+    connectionTracker.connect(proximityPromptService.PromptTriggered, function(prompt, player)
         if not isArcaneSessionActive() then
             return
         end
@@ -6411,7 +6429,7 @@ scanAllWorkspaceChests = function()
         "Prompt_Chest",
         "BuriedChests",
     }) do
-        collectionService:GetInstanceAddedSignal(tag):Connect(function(instance)
+        connectionTracker.connect(collectionService:GetInstanceAddedSignal(tag), function(instance)
             if not isArcaneSessionActive() then
                 return
             end
@@ -6440,7 +6458,7 @@ scanAllWorkspaceChests = function()
     -- Arcane can stream/create chest models after the initial scan. Do not
     -- depend on model names or tags in that case: an interaction appearing
     -- inside a generic hidden chest is enough to discover its real parent.
-    workspace.DescendantAdded:Connect(function(instance)
+    connectionTracker.connect(workspace.DescendantAdded, function(instance)
         if not isArcaneSessionActive() then
             return
         end
@@ -7258,11 +7276,11 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
     local spawningEnemies = objectsFolder and objectsFolder:FindFirstChild("SpawningEnemies")
 
     if spawningEnemies then
-        spawningEnemies.ChildAdded:Connect(function()
+        connectionTracker.connect(spawningEnemies.ChildAdded, function()
             task.defer(refreshBossTemplateRegistry)
         end)
 
-        spawningEnemies.ChildRemoved:Connect(function()
+        connectionTracker.connect(spawningEnemies.ChildRemoved, function()
             task.defer(refreshBossTemplateRegistry)
         end)
     end
@@ -7273,13 +7291,13 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         local npcLocations = seaContent and seaContent:FindFirstChild("NPCLocations")
 
         if npcLocations then
-            npcLocations.DescendantAdded:Connect(function()
+            connectionTracker.connect(npcLocations.DescendantAdded, function()
                 if Config.ArcaneSideQuestESP then
                     task.defer(scanSideQuestLocationRegistry)
                 end
             end)
 
-            npcLocations.DescendantRemoving:Connect(function(instance)
+            connectionTracker.connect(npcLocations.DescendantRemoving, function(instance)
                 if instance:IsA("BasePart")
                     and Config.ArcaneSideQuestESP then
                     task.defer(scanSideQuestLocationRegistry)
@@ -7288,7 +7306,7 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         end
     end
 
-    workspace.DescendantAdded:Connect(function(instance)
+    connectionTracker.connect(workspace.DescendantAdded, function(instance)
         if not isArcaneSessionActive() then
             return
         end
@@ -7339,7 +7357,7 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         end
     end)
 
-    workspace.DescendantRemoving:Connect(function(instance)
+    connectionTracker.connect(workspace.DescendantRemoving, function(instance)
         if not isArcaneSessionActive() then
             return
         end
@@ -7858,6 +7876,7 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
 
 
     local function cleanupArcaneSession()
+        connectionTracker.disconnectAll()
         stopAntiAFK()
 
         -- Always restore original client visuals before this session is torn down.
