@@ -369,13 +369,67 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         return options
     end
 
-    -- Spots are revealed in order: the game adds Text2 only after Text1
-    -- is dug, and so on. The current spot is the last one revealed.
+    -- The chart tool holds every spot from the start (Text1..TextN), but
+    -- they must be dug in order. The game's chart window
+    -- (PlayerGui.TreasureChartGui) only shows the spots reached so far,
+    -- so the current spot is the last one that window shows. A manual
+    -- override (NEXT SPOT button) wins over that.
+    solver.progress = setmetatable({}, {__mode = "k"})
+
+    function solver.guiRevealed(tool, spots)
+        local gui = Shared.playerGui and Shared.playerGui:FindFirstChild("TreasureChartGui")
+        local frame = gui and gui:FindFirstChild("Frame")
+        local texts = frame and frame:FindFirstChild("Frame")
+        texts = texts and texts:FindFirstChild("Back")
+        texts = texts and texts:FindFirstChild("Texts")
+        if not texts then
+            return nil
+        end
+        local title = frame:FindFirstChild("TitleText")
+        if title and title:IsA("TextLabel") and title.Text ~= "" and title.Text ~= tool.Name then
+            return nil -- the window belongs to another chart
+        end
+        local highest, matchedFirst = 0, false
+        for _, spot in ipairs(spots) do
+            local label = texts:FindFirstChild("Text" .. spot.index)
+            local probe = spot.text:sub(1, 40)
+            if label and label:IsA("GuiObject") and label.Visible
+                and (label:IsA("TextLabel") or label:IsA("TextButton"))
+                and label.Text:find(probe, 1, true) then
+                highest = math.max(highest, spot.index)
+                if spot.index == spots[1].index then
+                    matchedFirst = true
+                end
+            end
+        end
+        -- Only trust the window when it really shows this chart.
+        return matchedFirst and highest or nil
+    end
+
+    function solver.currentSpot(tool, spots)
+        if #spots == 0 then
+            return nil, "none"
+        end
+        local manual = solver.progress[tool]
+        if manual and spots[manual] then
+            return spots[manual], "manual"
+        end
+        local revealed = solver.guiRevealed(tool, spots)
+        if revealed then
+            for _, spot in ipairs(spots) do
+                if spot.index == revealed then
+                    return spot, "chart window"
+                end
+            end
+        end
+        return spots[1], "first spot"
+    end
+
     -- Mythical charts can say "[island] or [island]" (and the same for
     -- direction), so each option becomes its own area.
     function solver.activeSpots(tool)
         local spots = solver.readChartSpots(tool)
-        local current = spots[#spots]
+        local current, source = solver.currentSpot(tool, spots)
         if not current then
             return {}, 0
         end
@@ -396,7 +450,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                 }
             end
         end
-        return list, #spots
+        return list, #spots, source
     end
 
     function solver.islandRoots()
@@ -842,6 +896,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
     local miscTab = UI.tabs and UI.tabs["Misc"]
     local statusLabel
     local tpButton
+    local nextSpotButton
 
     if miscTab and UI.createSection and UI.createToggle then
         local section = UI.createSection(miscTab, "Treasure Chart", 412)
@@ -866,7 +921,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         statusLabel.Parent = section
 
         tpButton = Instance.new("TextButton")
-        tpButton.Size = UDim2.new(1, -20, 0, 26)
+        tpButton.Size = UDim2.new(1, -120, 0, 26)
         tpButton.Position = UDim2.fromOffset(10, 114)
         tpButton.BackgroundColor3 = Color3.fromRGB(34, 110, 62)
         tpButton.BorderSizePixel = 0
@@ -876,6 +931,18 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         tpButton.TextSize = 11
         tpButton.Parent = section
         Instance.new("UICorner", tpButton).CornerRadius = UDim.new(0, 8)
+
+        nextSpotButton = Instance.new("TextButton")
+        nextSpotButton.Size = UDim2.fromOffset(96, 26)
+        nextSpotButton.Position = UDim2.new(1, -106, 0, 114)
+        nextSpotButton.BackgroundColor3 = Color3.fromRGB(70, 60, 38)
+        nextSpotButton.BorderSizePixel = 0
+        nextSpotButton.Text = "NEXT SPOT"
+        nextSpotButton.TextColor3 = Color3.fromRGB(255, 245, 225)
+        nextSpotButton.Font = Enum.Font.GothamBold
+        nextSpotButton.TextSize = 10
+        nextSpotButton.Parent = section
+        Instance.new("UICorner", nextSpotButton).CornerRadius = UDim.new(0, 8)
 
         local scanButton = Instance.new("TextButton")
         scanButton.Size = UDim2.new(1, -262, 0, 24)
@@ -1062,11 +1129,28 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             line("")
             local northVector, northSource = solver.northVector()
             line(("SOLVER (north = %s from %s):"):format(tostring(northVector), northSource))
+            local chartGui = Shared.playerGui and Shared.playerGui:FindFirstChild("TreasureChartGui")
+            if chartGui then
+                line("  CHART WINDOW (" .. chartGui.ClassName .. ", Enabled="
+                    .. tostring(chartGui:IsA("ScreenGui") and chartGui.Enabled) .. "):")
+                for _, object in ipairs(chartGui:GetDescendants()) do
+                    if object:IsA("TextLabel") or object:IsA("TextButton") then
+                        line(("    %s Visible=%s Transp=%.2f = %s"):format(
+                            object:GetFullName():sub(#chartGui:GetFullName() + 2),
+                            tostring(object.Visible), object.TextTransparency, short(object.Text)))
+                    end
+                end
+            end
             for _, tool in ipairs(getChartTools()) do
                 local allSpots = solver.readChartSpots(tool)
+                local current, source = solver.currentSpot(tool, allSpots)
+                line(("  current spot = %s (from %s), chart window says %s"):format(
+                    current and tostring(current.index) or "?", tostring(source),
+                    tostring(solver.guiRevealed(tool, allSpots))))
                 for _, spot in ipairs(allSpots) do
                     line(("  SPOT %d (%s) island=%s dir=%s"):format(spot.index,
-                        spot.index == #allSpots and "CURRENT" or "done",
+                        spot == current and "CURRENT"
+                            or (current and spot.index < current.index and "done" or "later"),
                         spot.island, spot.direction))
                 end
                 for _, spot in ipairs((solver.activeSpots(tool))) do
@@ -1718,6 +1802,37 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         return true, "TP: " .. entry.label .. ". Dig here, press TP again for the next part."
     end
 
+    if nextSpotButton then
+        nextSpotButton.Activated:Connect(function()
+            local chart = getSelectedChart()
+            if not chart then
+                if statusLabel then
+                    statusLabel.Text = "Hold a Treasure Chart first."
+                    statusHoldUntil = os.clock() + 4
+                end
+                return
+            end
+            local spots = solver.readChartSpots(chart)
+            if #spots == 0 then
+                return
+            end
+            local current = solver.currentSpot(chart, spots)
+            local position = 1
+            for index, spot in ipairs(spots) do
+                if spot == current then
+                    position = index
+                end
+            end
+            solver.progress[chart] = position % #spots + 1
+            local nextSpot = spots[solver.progress[chart]]
+            if statusLabel then
+                statusLabel.Text = ("Now showing spot %d of %d: %s"):format(
+                    nextSpot.index, #spots, nextSpot.island)
+                statusHoldUntil = os.clock() + 4
+            end
+        end)
+    end
+
     if tpButton then
         local busy = false
         tpButton.Activated:Connect(function()
@@ -1748,7 +1863,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                 local currentTools, currentSpots = {}, {}
                 local root = getPlayerRoot()
                 local exactCount, spotCount, problems = 0, 0, {}
-                local spotTotal, currentSpotIndex = 0, nil
+                local spotTotal, currentSpotIndex, spotSource = 0, nil, nil
 
                 for _, tool in ipairs(tools) do
                     currentTools[tool] = true
@@ -1771,7 +1886,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                     else
                         destroyMarker(tool)
                         local active
-                        active, spotTotal = solver.activeSpots(tool)
+                        active, spotTotal, spotSource = solver.activeSpots(tool)
                         for _, spot in ipairs(active) do
                             currentSpots[spot.key] = true
                             local data = spotMarkers[spot.key]
@@ -1823,8 +1938,8 @@ function ArcaneTreasure.Init(Shared, UI, Context)
                         or "Chart: no Treasure Chart in your backpack.")
                 else
                     local text = currentSpotIndex
-                        and ("Chart: %s - spot %d (revealed %d) in green"):format(
-                            held.Name, currentSpotIndex, spotTotal)
+                        and ("Chart: %s - spot %d of %d in green (%s). NEXT SPOT if it's done."):format(
+                            held.Name, currentSpotIndex, spotTotal, tostring(spotSource))
                         or ("Chart: %s"):format(held.Name)
                     if exactCount > 0 then
                         text ..= (", %d sea chart spot(s)"):format(exactCount)
