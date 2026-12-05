@@ -338,6 +338,8 @@ function UI.Init(Shared)
                 )
             end
         end)
+
+        return toggleBtnItem
     end
 
     local function createDropdown(parent, title, desc, options, configKey, posX, posY, width)

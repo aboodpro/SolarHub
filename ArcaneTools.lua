@@ -6,6 +6,8 @@ local ArcaneTools = {}
 local CONFIG_KEYS = {
     "ArcaneBossESP",
     "ArcaneWantedCriminalESP",
+    "ArcaneWantedCriminalNotify",
+    "SolarDeveloperMode",
     "ArcaneBossDebug",
     "ArcaneSideQuestESP",
     "ArcaneChestESP",
@@ -148,6 +150,15 @@ function ArcaneTools.Init(Shared, UI, Context)
         end
         return table.concat(lines, "\n")
     end
+
+    local developerSection = UI.createSection(miscTab, "Developer", 84)
+    UI.createToggle(
+        developerSection,
+        "Developer Mode",
+        "Shows debug and scan tools (Chest Debug, Structure Scan, Wanted Debug).",
+        "SolarDeveloperMode",
+        32
+    )
 
     local section = UI.createSection(miscTab, "SolarHub Diagnostics", 382)
 

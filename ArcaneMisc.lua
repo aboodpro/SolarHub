@@ -3202,6 +3202,24 @@ function ArcaneMisc.Init(Shared, UI, Context)
     end
 
     local isArcaneSessionActive = Context.isSessionActive
+
+    -- Game-wide signal connections (Workspace, CollectionService, folders)
+    -- outlive this session unless disconnected, and every re-run of the
+    -- script would add another copy. Track them and disconnect on cleanup.
+    local connectionTracker = {list = {}}
+    function connectionTracker.connect(signal, callback)
+        local connection = signal:Connect(callback)
+        table.insert(connectionTracker.list, connection)
+        return connection
+    end
+    function connectionTracker.disconnectAll()
+        for _, connection in ipairs(connectionTracker.list) do
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
+        table.clear(connectionTracker.list)
+    end
     local Config = Shared.Config
     local tabs = UI.tabs or {}
     local tabButtons = UI.tabButtons or {}
@@ -4031,8 +4049,12 @@ function ArcaneMisc.Init(Shared, UI, Context)
         local bestOwnerScore = 0
         local bestDistance = math.huge
 
-        for _, object in ipairs(workspace:GetDescendants()) do
-            if object:IsA("Model") and isBoatLikeModel(object) then
+        -- Yield while walking Workspace so the search never freezes a frame.
+        for index, object in ipairs(workspace:GetDescendants()) do
+            if index % 600 == 0 then
+                task.wait()
+            end
+            if object.Parent and object:IsA("Model") and isBoatLikeModel(object) then
                 local ownerScore = getBoatOwnerEvidenceScore(object)
                 if ownerScore > 0 then
                     local root = getOwnedBoatRoot(object)
@@ -4141,21 +4163,26 @@ function ArcaneMisc.Init(Shared, UI, Context)
             end
 
             if not ownedBoatCache and os.clock() >= boatNextScanAt then
-                boatNextScanAt = os.clock() + 4.5
-                local ok, boat = pcall(function()
-                    local found = findMyBoat()
-                    return found
-                end)
+                -- Search in the background: a full Workspace walk inside
+                -- Heartbeat caused a hitch every few seconds.
+                boatNextScanAt = math.huge
+                task.spawn(function()
+                    local ok, boat = pcall(function()
+                        local found = findMyBoat()
+                        return found
+                    end)
 
-                if ok and boat then
-                    ownedBoatCache = boat
-                    setBoatStatus("Speed control found your boat: " .. boat.Name, false)
-                else
-                    setBoatStatus(
-                        "Speed control ON, but no ownership-verified boat is available.",
-                        true
-                    )
-                end
+                    if ok and boat then
+                        ownedBoatCache = boat
+                        setBoatStatus("Speed control found your boat: " .. boat.Name, false)
+                    else
+                        setBoatStatus(
+                            "Speed control ON, but no ownership-verified boat is available.",
+                            true
+                        )
+                    end
+                    boatNextScanAt = os.clock() + 4.5
+                end)
             end
         end
 
@@ -4496,7 +4523,10 @@ function ArcaneMisc.Init(Shared, UI, Context)
         80
     )
 
-    UI.createToggle(
+    -- Debug tools in this section only show in Developer Mode.
+    local developerOnly = {}
+
+    developerOnly[#developerOnly + 1] = UI.createToggle(
         section,
         "Structure Scan",
         "Scans bosses, chests, side quest NPCs/locations, templates and remotes.",
@@ -4515,6 +4545,7 @@ function ArcaneMisc.Init(Shared, UI, Context)
     scanButton.TextSize = 10
     scanButton.Parent = section
     Instance.new("UICorner", scanButton).CornerRadius = UDim.new(0, 8)
+    developerOnly[#developerOnly + 1] = scanButton
 
     local copyButton = Instance.new("TextButton")
     copyButton.Size = UDim2.fromOffset(70, 24)
@@ -4527,6 +4558,7 @@ function ArcaneMisc.Init(Shared, UI, Context)
     copyButton.TextSize = 9
     copyButton.Parent = section
     Instance.new("UICorner", copyButton).CornerRadius = UDim.new(0, 6)
+    developerOnly[#developerOnly + 1] = copyButton
 
     local debugBox = Instance.new("TextBox")
     debugBox.Position = UDim2.fromOffset(8, 267)
@@ -4545,6 +4577,7 @@ function ArcaneMisc.Init(Shared, UI, Context)
     debugBox.Text = "Ready. Press SCAN ARCANE STRUCTURE."
     debugBox.Parent = section
     Instance.new("UICorner", debugBox).CornerRadius = UDim.new(0, 7)
+    developerOnly[#developerOnly + 1] = debugBox
 
     local lastScanText = debugBox.Text
     local DEBUG_BOX_MAX_CHARS = 180000
@@ -4622,6 +4655,33 @@ function ArcaneMisc.Init(Shared, UI, Context)
     statusLabel.TextSize = 9
     statusLabel.TextXAlignment = Enum.TextXAlignment.Left
     statusLabel.Parent = section
+
+    -- Developer Mode (toggle in SolarHub Diagnostics) shows the debug tools;
+    -- otherwise the section shrinks to just the ESP toggles and status line.
+    task.spawn(function()
+        local lastMode = nil
+        while isArcaneSessionActive() and section.Parent do
+            local mode = Config.SolarDeveloperMode == true
+            if mode ~= lastMode then
+                lastMode = mode
+                for _, item in ipairs(developerOnly) do
+                    if item then
+                        item.Visible = mode
+                    end
+                end
+                statusLabel.Position = UDim2.fromOffset(8, mode and 212 or 132)
+                section.Size = UDim2.new(1, 0, 0, mode and 408 or 162)
+                if not mode then
+                    Config.ArcaneBossDebug = false
+                    if Shared.configRefreshers
+                        and Shared.configRefreshers.ArcaneBossDebug then
+                        pcall(Shared.configRefreshers.ArcaneBossDebug)
+                    end
+                end
+            end
+            task.wait(0.5)
+        end
+    end)
 
     
     local scanSelectedChests, scanAllWorkspaceChests
@@ -4920,9 +4980,6 @@ function ArcaneMisc.Init(Shared, UI, Context)
 
     local espObjects = {}
     local candidateModels = {}
-    local wantedCriminalESPObjects = {}
-    local wantedCriminalCandidates = setmetatable({}, {__mode = "k"})
-    local wantedCriminalDetectionCache = setmetatable({}, {__mode = "k"})
 
     local chestESPObjects = {}
     local staticChestESPObjects = {}
@@ -4969,933 +5026,6 @@ function ArcaneMisc.Init(Shared, UI, Context)
             espObjects[model] = nil
         end
     end
-
-    local function destroyWantedCriminalESP(model)
-        local data = wantedCriminalESPObjects[model]
-
-        if not data then
-            return
-        end
-
-        if data.highlight then
-            pcall(function()
-                data.highlight:Destroy()
-            end)
-        end
-
-        if data.billboard then
-            pcall(function()
-                data.billboard:Destroy()
-            end)
-        end
-
-        wantedCriminalESPObjects[model] = nil
-    end
-
-    local function hasWantedCriminalText(value)
-        local normalized = normalizeName(value)
-        return normalized:find("wantedcriminal", 1, true) ~= nil
-            or normalized:find("notoriouscriminal", 1, true) ~= nil
-            or normalized:find("wantednpc", 1, true) ~= nil
-            or normalized:find("bountynpc", 1, true) ~= nil
-            or normalized:find("bountycriminal", 1, true) ~= nil
-            or (normalized:find("wanted", 1, true) ~= nil
-                and normalized:find("criminal", 1, true) ~= nil)
-    end
-
-    local function isWantedTitleText(value)
-        -- Overhead titles are often just "Criminal" or "Wanted" on their own.
-        local normalized = normalizeName(value)
-        return normalized == "criminal"
-            or normalized == "wanted"
-            or normalized:sub(1, 8) == "criminal"
-            or normalized:sub(1, 6) == "wanted"
-    end
-
-    local function isOwnSolarVisual(object)
-        local name = tostring(object.Name)
-        return name:sub(1, 5) == "Solar"
-            or object:FindFirstAncestor("SolarWantedCriminalESPInfo") ~= nil
-            or object:FindFirstAncestor("SolarBossESPInfo") ~= nil
-    end
-
-    -- Arcane marks a wanted criminal by name on a Wanted Poster: the tool's
-    -- ToolTip reads "<Name>'s Wanted Poster" and the NPC spawns in
-    -- Workspace.Enemies under that name. Nothing on the NPC itself says so.
-    local wantedPosters = {names = {}, list = {}, refreshedAt = -math.huge}
-
-    function wantedPosters.addName(rawName)
-        local name = tostring(rawName or "")
-        -- "Jorund's Wanted Poster" -> "Jorund"
-        local cut = name:lower():find("wanted poster", 1, true)
-        if cut then
-            name = name:sub(1, cut - 1)
-        end
-        name = name:gsub("%s+$", "")
-        if name:sub(-2) == "'s" then
-            name = name:sub(1, -3)
-        elseif name:sub(-4) == "\u{2019}s" then
-            name = name:sub(1, -5)
-        end
-        name = name:gsub("^%s+", ""):gsub("%s+$", "")
-        local key = normalizeName(name)
-        if key ~= "" and key ~= "wantedposter" and not wantedPosters.names[key] then
-            wantedPosters.names[key] = name
-            wantedPosters.list[#wantedPosters.list + 1] = name
-        end
-    end
-
-    function wantedPosters.refresh(force)
-        local now = os.clock()
-        if not force and now - wantedPosters.refreshedAt < 2 then
-            return wantedPosters.names
-        end
-        wantedPosters.refreshedAt = now
-        wantedPosters.names = {}
-        wantedPosters.list = {}
-
-        local function readTools(container)
-            if not container then
-                return
-            end
-            for _, tool in ipairs(container:GetChildren()) do
-                if tool:IsA("Tool")
-                    and normalizeName(tool.Name):find("wantedposter", 1, true) then
-                    local tip = tostring(tool.ToolTip or "")
-                    if tip:lower():find("wanted poster", 1, true) then
-                        wantedPosters.addName(tip)
-                    end
-                end
-            end
-        end
-
-        local player = Shared.player
-        if player then
-            readTools(player:FindFirstChildOfClass("Backpack"))
-            readTools(player.Character)
-        end
-
-        -- Open Bounty Book / bounty board UIs show posters with a "Criminal"
-        -- label. "CriminalPlr" is the player-poster variant and is skipped.
-        if Shared.playerGui then
-            for _, label in ipairs(Shared.playerGui:GetDescendants()) do
-                if label:IsA("TextLabel")
-                    and label.Name == "Criminal"
-                    and label.Parent
-                    and label.Parent.Name == "Poster"
-                    and label.Visible then
-                    wantedPosters.addName(label.Text)
-                end
-            end
-        end
-
-        return wantedPosters.names
-    end
-
-    -- Every Arcane NPC carries Data.RenownType ("Neutral" for ordinary
-    -- enemies). Huntable wanted NPCs have bounty-side renown, the same scale
-    -- players use: Lawbreaker < Criminal < Villain (Bounty) vs Fame/Hero.
-    wantedPosters.bountyRenown = {
-        bounty = true, criminal = true, villain = true,
-        lawbreaker = true, wanted = true, negative = true,
-    }
-
-    function wantedPosters.getRenownType(model)
-        local dataFolder = model:FindFirstChild("Data")
-        local renownValue = dataFolder and dataFolder:FindFirstChild("RenownType")
-        if renownValue and renownValue:IsA("StringValue") then
-            return renownValue.Value
-        end
-        return nil
-    end
-
-    function wantedPosters.hasBountyRenown(model)
-        local renownType = wantedPosters.getRenownType(model)
-        return renownType ~= nil
-            and wantedPosters.bountyRenown[normalizeName(renownType)] == true
-    end
-
-    -- In-game the target bar reads "<Name>, the Wanted Criminal": the NPC's
-    -- Attributes.Title StringValue / Head.Overhead.Title label.
-    function wantedPosters.hasWantedTitle(model)
-        local attributes = model:FindFirstChild("Attributes")
-        local titleValue = attributes and attributes:FindFirstChild("Title")
-        if titleValue and titleValue:IsA("StringValue")
-            and normalizeName(titleValue.Value):find("wantedcriminal", 1, true) then
-            return true
-        end
-
-        local head = model:FindFirstChild("Head")
-        local overhead = head and head:FindFirstChild("Overhead")
-        local titleLabel = overhead and overhead:FindFirstChild("Title")
-        if titleLabel and titleLabel:IsA("TextLabel")
-            and normalizeName(titleLabel.Text):find("wantedcriminal", 1, true) then
-            return true
-        end
-
-        local okTitle, attributeTitle = pcall(function()
-            return model:GetAttribute("Title")
-        end)
-        return okTitle
-            and normalizeName(attributeTitle):find("wantedcriminal", 1, true) ~= nil
-    end
-
-    function wantedPosters.matches(model)
-        if wantedPosters.hasWantedTitle(model)
-            or wantedPosters.hasBountyRenown(model) then
-            return true
-        end
-
-        local names = wantedPosters.refresh(false)
-        if next(names) == nil then
-            return false
-        end
-
-        if names[normalizeName(model.Name)] then
-            return true
-        end
-
-        local attributes = model:FindFirstChild("Attributes")
-        local displayValue = attributes and attributes:FindFirstChild("DisplayName")
-        if displayValue and displayValue:IsA("StringValue")
-            and names[normalizeName(displayValue.Value)] then
-            return true
-        end
-
-        local head = model:FindFirstChild("Head")
-        local overhead = head and head:FindFirstChild("Overhead")
-        local playerLabel = overhead and overhead:FindFirstChild("Player")
-        if playerLabel and playerLabel:IsA("TextLabel")
-            and names[normalizeName(playerLabel.Text)] then
-            return true
-        end
-
-        return false
-    end
-
-    local function isWantedCriminalModel(model)
-        if not model or not model.Parent or not model:IsA("Model") then
-            return false
-        end
-
-        -- Never treat real players as wanted NPCs.
-        if game:GetService("Players"):GetPlayerFromCharacter(model) then
-            return false
-        end
-
-        if wantedPosters.matches(model) then
-            wantedCriminalDetectionCache[model] = {
-                isWanted = true,
-                checkedAt = os.clock(),
-            }
-            return true
-        end
-
-        local now = os.clock()
-        local cached = wantedCriminalDetectionCache[model]
-        if cached then
-            -- A negative check is much more expensive than reading the cached
-            -- result. Recheck unknown NPCs every few seconds, while positive
-            -- matches refresh sooner in case the game changes their status.
-            local cacheWindow = cached.isWanted and 1 or 8
-            if now - cached.checkedAt < cacheWindow then
-                return cached.isWanted
-            end
-        end
-
-        local function isTruthy(value)
-            if value == true then
-                return true
-            end
-            if type(value) == "number" then
-                return value ~= 0
-            end
-            if type(value) == "string" then
-                local normalized = normalizeName(value)
-                return normalized == "true"
-                    or normalized == "wanted"
-                    or normalized == "criminal"
-                    or normalized == "wantedcriminal"
-                    or normalized == "notoriouscriminal"
-            end
-            return false
-        end
-
-        local wanted = hasWantedCriminalText(model.Name)
-        local humanoid = model:FindFirstChildOfClass("Humanoid")
-        if humanoid and hasWantedCriminalText(humanoid.DisplayName) then
-            wanted = true
-        end
-
-        -- Read explicit game metadata from the model, rig parts, and value objects.
-        -- Wanted NPCs have randomized names, so name matching alone is insufficient.
-        local objectsToCheck = {model}
-        local allModelText = {tostring(model.Name)}
-        if humanoid then
-            allModelText[#allModelText + 1] = tostring(humanoid.DisplayName)
-        end
-
-        for _, descendant in ipairs(model:GetDescendants()) do
-            if not isOwnSolarVisual(descendant) then
-                objectsToCheck[#objectsToCheck + 1] = descendant
-                if descendant:IsA("TextLabel")
-                    or descendant:IsA("TextButton")
-                    or descendant:IsA("TextBox") then
-                    allModelText[#allModelText + 1] = tostring(descendant.Text)
-                    if isWantedTitleText(descendant.Text) then
-                        wanted = true
-                    end
-                end
-            end
-        end
-
-        if not wanted and hasWantedCriminalText(table.concat(allModelText, " ")) then
-            wanted = true
-        end
-
-        for _, object in ipairs(objectsToCheck) do
-            if wanted then
-                break
-            end
-
-            local normalizedObjectName = normalizeName(object.Name)
-            local objectValue
-
-            if object:IsA("BoolValue")
-                or object:IsA("StringValue")
-                or object:IsA("IntValue")
-                or object:IsA("NumberValue") then
-                objectValue = object.Value
-            end
-
-            if (normalizedObjectName == "wanted"
-                or normalizedObjectName == "iswanted"
-                or normalizedObjectName == "wantedcriminal"
-                or normalizedObjectName == "iswantedcriminal"
-                or normalizedObjectName == "criminal"
-                or normalizedObjectName == "iscriminal"
-                or normalizedObjectName == "notoriouscriminal")
-                and isTruthy(objectValue) then
-                wanted = true
-                break
-            end
-
-            if objectValue ~= nil and hasWantedCriminalText(objectValue) then
-                wanted = true
-                break
-            end
-
-            if object:IsA("TextLabel")
-                or object:IsA("TextButton")
-                or object:IsA("TextBox") then
-                if hasWantedCriminalText(object.Text) then
-                    wanted = true
-                    break
-                end
-            end
-
-            local okAttributes, attributes = pcall(function()
-                return object:GetAttributes()
-            end)
-            if okAttributes and type(attributes) == "table" then
-                for key, value in pairs(attributes) do
-                    local normalizedKey = normalizeName(key)
-                    local metadataKey = normalizedKey:find("type", 1, true) ~= nil
-                        or normalizedKey:find("status", 1, true) ~= nil
-                        or normalizedKey:find("role", 1, true) ~= nil
-                        or normalizedKey:find("faction", 1, true) ~= nil
-                        or normalizedKey:find("alignment", 1, true) ~= nil
-                    local metadataValue = normalizeName(value)
-
-                    if hasWantedCriminalText(value)
-                        or ((normalizedKey:find("wanted", 1, true) ~= nil
-                            or normalizedKey:find("criminal", 1, true) ~= nil
-                            or normalizedKey:find("bounty", 1, true) ~= nil)
-                            and isTruthy(value))
-                        or (metadataKey and (
-                            metadataValue == "wanted"
-                            or metadataValue == "criminal"
-                            or metadataValue == "bounty"
-                            or metadataValue == "bountyhunter"
-                            or metadataValue == "wantednpc"
-                            or metadataValue == "notorious"
-                            or metadataValue == "villain"
-                        )) then
-                        wanted = true
-                        break
-                    end
-                end
-            end
-
-            if not wanted and (object == model or object:IsA("Model")) then
-                local okTags, tags = pcall(function()
-                    return game:GetService("CollectionService"):GetTags(object)
-                end)
-                if okTags and type(tags) == "table" then
-                    for _, tag in ipairs(tags) do
-                        local normalizedTag = normalizeName(tag)
-                        if hasWantedCriminalText(tag)
-                            or normalizedTag == "wanted"
-                            or normalizedTag == "criminal"
-                            or normalizedTag == "bounty" then
-                            wanted = true
-                            break
-                        end
-                    end
-                end
-            end
-        end
-
-        -- Some overhead tags are parented to PlayerGui and point at the NPC via Adornee.
-        -- Check those GUIs too; this avoids missing a wanted title outside the Model tree.
-        if not wanted and Shared.playerGui then
-            for _, gui in ipairs(Shared.playerGui:GetDescendants()) do
-                if gui:IsA("BillboardGui") and gui.Adornee then
-                    local adornee = gui.Adornee
-                    local adorneeModel = adornee:IsA("Model")
-                        and adornee
-                        or adornee:FindFirstAncestorOfClass("Model")
-
-                    if adorneeModel == model then
-                        local parts = {}
-                        local titleMatch = false
-                        for _, descendant in ipairs(gui:GetDescendants()) do
-                            if descendant:IsA("TextLabel")
-                                or descendant:IsA("TextButton")
-                                or descendant:IsA("TextBox") then
-                                parts[#parts + 1] = tostring(descendant.Text)
-                                if isWantedTitleText(descendant.Text) then
-                                    titleMatch = true
-                                end
-                            end
-                        end
-                        if titleMatch or hasWantedCriminalText(table.concat(parts, " ")) then
-                            wanted = true
-                            break
-                        end
-                    end
-                end
-            end
-        end
-
-        -- A spawned NPC can be grouped below a folder named for bounties/criminals.
-        if not wanted then
-            local parent = model.Parent
-            while parent and parent ~= workspace do
-                local parentName = normalizeName(parent.Name)
-                if parentName:find("wantedcriminal", 1, true)
-                    or parentName:find("wantednpc", 1, true)
-                    or parentName:find("bountynpc", 1, true)
-                    or parentName == "criminals" then
-                    wanted = true
-                    break
-                end
-                parent = parent.Parent
-            end
-        end
-
-        wantedCriminalDetectionCache[model] = {
-            isWanted = wanted,
-            checkedAt = now,
-        }
-
-        return wanted
-    end
-
-    local function createWantedCriminalESP(model)
-        if not Config.ArcaneWantedCriminalESP
-            or not isWantedCriminalModel(model)
-            or wantedCriminalESPObjects[model] then
-            return
-        end
-
-        local humanoid = model:FindFirstChildOfClass("Humanoid")
-        local root = getRoot(model)
-        if not humanoid or not root then
-            return
-        end
-
-        local highlight = Instance.new("Highlight")
-        highlight.Name = "SolarWantedCriminalESP"
-        markSolarHubVisual(highlight)
-        highlight.Adornee = model
-        highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        highlight.FillColor = Color3.fromRGB(210, 45, 78)
-        highlight.OutlineColor = Color3.fromRGB(255, 105, 135)
-        highlight.FillTransparency = 0.78
-        highlight.OutlineTransparency = 0
-        highlight.Parent = model
-
-        local billboard = Instance.new("BillboardGui")
-        billboard.Name = "SolarWantedCriminalESPInfo"
-        markSolarHubVisual(billboard)
-        billboard.Adornee = root
-        billboard.AlwaysOnTop = true
-        billboard.MaxDistance = 0
-        billboard.Size = UDim2.fromOffset(270, 76)
-        billboard.StudsOffset = Vector3.new(0, 4.2, 0)
-        billboard.Parent = root
-
-        local label = Instance.new("TextLabel")
-        label.BackgroundTransparency = 1
-        label.Size = UDim2.fromScale(1, 1)
-        label.Font = Enum.Font.GothamBold
-        label.TextColor3 = Color3.fromRGB(255, 105, 135)
-        label.TextStrokeTransparency = 0.2
-        label.TextSize = 13
-        label.TextWrapped = true
-        label.Text = "WANTED CRIMINAL"
-        label.Parent = billboard
-
-        wantedCriminalESPObjects[model] = {
-            highlight = highlight,
-            billboard = billboard,
-            label = label,
-        }
-    end
-
-    -------------------------------------------------
-    -- WANTED CRIMINAL DEBUG
-    -------------------------------------------------
-    -- Wrapped in its own function: ArcaneMisc.Init is close to Luau's
-    -- 200-local limit, so new top-level locals here break compilation.
-    ;(function()
-    -- Dumps every non-player NPC in the server so we can see whether any
-    -- criminal exists and how the game marks it.
-
-    local WANTED_DEBUG_KEYWORDS = {
-        "crim", "wanted", "bounty", "notor", "rival",
-        "outlaw", "jail", "arrest", "prison", "villain",
-    }
-
-    local function findWantedDebugKeyword(value)
-        local lowered = tostring(value or ""):lower()
-        for _, keyword in ipairs(WANTED_DEBUG_KEYWORDS) do
-            if lowered:find(keyword, 1, true) then
-                return keyword
-            end
-        end
-        return nil
-    end
-
-    local function shortValue(value)
-        local text = tostring(value)
-        if #text > 80 then
-            text = text:sub(1, 80) .. "..."
-        end
-        return (text:gsub("\n", " "))
-    end
-
-    local function collectNPCDebugInfo(model, playerRoot, adorneeGuis)
-        local info = {
-            model = model,
-            path = model:GetFullName(),
-            lines = {},
-            suspect = nil,
-            distance = math.huge,
-        }
-
-        local function note(line, value)
-            info.lines[#info.lines + 1] = line
-            if not info.suspect then
-                info.suspect = findWantedDebugKeyword(value or line)
-            end
-        end
-
-        local humanoid = model:FindFirstChildOfClass("Humanoid")
-        local root = getRoot(model)
-        if root and playerRoot then
-            info.distance = (playerRoot.Position - root.Position).Magnitude
-        end
-
-        info.suspect = findWantedDebugKeyword(model.Name)
-        if humanoid then
-            note("  Humanoid.DisplayName = " .. shortValue(humanoid.DisplayName), humanoid.DisplayName)
-            note(("  HP = %d/%d"):format(
-                math.floor(humanoid.Health), math.floor(humanoid.MaxHealth)), "")
-        end
-
-        local function addAttributes(object, prefix)
-            local ok, attributes = pcall(function()
-                return object:GetAttributes()
-            end)
-            if ok and type(attributes) == "table" then
-                for key, value in pairs(attributes) do
-                    note(("  %sAttr %s = %s"):format(prefix, tostring(key), shortValue(value)),
-                        tostring(key) .. " " .. tostring(value))
-                end
-            end
-        end
-
-        addAttributes(model, "")
-        if humanoid then
-            addAttributes(humanoid, "Humanoid.")
-        end
-
-        local okTags, tags = pcall(function()
-            return game:GetService("CollectionService"):GetTags(model)
-        end)
-        if okTags and type(tags) == "table" and #tags > 0 then
-            note("  Tags = " .. table.concat(tags, ", "), table.concat(tags, " "))
-        end
-
-        for _, descendant in ipairs(model:GetDescendants()) do
-            if not isOwnSolarVisual(descendant) then
-                if descendant:IsA("ValueBase") then
-                    local okValue, value = pcall(function()
-                        return descendant.Value
-                    end)
-                    note(("  %s %s = %s"):format(
-                        descendant.ClassName,
-                        descendant:GetFullName():sub(#info.path + 2),
-                        okValue and shortValue(value) or "?"
-                    ), descendant.Name .. " " .. tostring(value))
-                elseif descendant:IsA("TextLabel")
-                    or descendant:IsA("TextButton")
-                    or descendant:IsA("TextBox") then
-                    if descendant.Text ~= "" then
-                        note(("  Text %s = %s"):format(
-                            descendant:GetFullName():sub(#info.path + 2),
-                            shortValue(descendant.Text)
-                        ), descendant.Text)
-                    end
-                elseif descendant:IsA("Model") or descendant:IsA("Folder") then
-                    if findWantedDebugKeyword(descendant.Name) then
-                        note("  Child " .. descendant.ClassName .. " " .. descendant.Name, descendant.Name)
-                    end
-                end
-                addAttributes(descendant, descendant.Name .. ".")
-            end
-        end
-
-        for _, gui in ipairs(adorneeGuis[model] or {}) do
-            for _, descendant in ipairs(gui:GetDescendants()) do
-                if (descendant:IsA("TextLabel") or descendant:IsA("TextButton"))
-                    and descendant.Text ~= "" then
-                    note("  PlayerGui overhead = " .. shortValue(descendant.Text), descendant.Text)
-                end
-            end
-        end
-
-        local parent = model.Parent
-        while parent and parent ~= workspace do
-            if findWantedDebugKeyword(parent.Name) then
-                info.suspect = info.suspect or findWantedDebugKeyword(parent.Name)
-            end
-            parent = parent.Parent
-        end
-
-        return info
-    end
-
-    local function runWantedCriminalDebug(setText)
-        local Players = game:GetService("Players")
-        local out = {}
-        local function line(text)
-            out[#out + 1] = tostring(text)
-        end
-
-        setText("Scanning NPCs... please wait")
-
-        local character = Shared.player and Shared.player.Character
-        local playerRoot = character and character:FindFirstChild("HumanoidRootPart")
-
-        -- Overhead GUIs that live in PlayerGui and point at an NPC.
-        local adorneeGuis = {}
-        local playerGuiHits = {}
-        if Shared.playerGui then
-            for _, gui in ipairs(Shared.playerGui:GetDescendants()) do
-                if gui:IsA("BillboardGui") and gui.Adornee
-                    and not isOwnSolarVisual(gui) then
-                    local adornee = gui.Adornee
-                    local owner = adornee:IsA("Model") and adornee
-                        or adornee:FindFirstAncestorOfClass("Model")
-                    if owner then
-                        adorneeGuis[owner] = adorneeGuis[owner] or {}
-                        table.insert(adorneeGuis[owner], gui)
-                    end
-                elseif (gui:IsA("TextLabel") or gui:IsA("TextButton"))
-                    and not isOwnSolarVisual(gui)
-                    and findWantedDebugKeyword(gui.Text)
-                    and #playerGuiHits < 30 then
-                    playerGuiHits[#playerGuiHits + 1] =
-                        gui:GetFullName() .. " = " .. shortValue(gui.Text)
-                end
-            end
-        end
-
-        local npcs = {}
-        local descendants = workspace:GetDescendants()
-        for index, instance in ipairs(descendants) do
-            if instance:IsA("Model")
-                and instance:FindFirstChildOfClass("Humanoid")
-                and not Players:GetPlayerFromCharacter(instance)
-                and not isOwnSolarVisual(instance) then
-                local ok, info = pcall(collectNPCDebugInfo, instance, playerRoot, adorneeGuis)
-                if ok then
-                    local okDetect, detected = pcall(isWantedCriminalModel, instance)
-                    info.detected = okDetect and detected == true
-                    npcs[#npcs + 1] = info
-                end
-            end
-            if index % 400 == 0 then
-                task.wait()
-            end
-        end
-
-        table.sort(npcs, function(a, b)
-            local aRank = (a.detected and 0) or (a.suspect and 1) or 2
-            local bRank = (b.detected and 0) or (b.suspect and 1) or 2
-            if aRank ~= bRank then
-                return aRank < bRank
-            end
-            return a.distance < b.distance
-        end)
-
-        local detectedCount, suspectCount = 0, 0
-        for _, info in ipairs(npcs) do
-            if info.detected then
-                detectedCount += 1
-            elseif info.suspect then
-                suspectCount += 1
-            end
-        end
-
-        local folderCounts = {}
-        for _, name in ipairs({"NPCs", "Enemies"}) do
-            local folder = workspace:FindFirstChild(name)
-            folderCounts[#folderCounts + 1] = name .. "="
-                .. (folder and tostring(#folder:GetChildren()) or "missing")
-        end
-
-        line("WANTED CRIMINAL DEBUG v4")
-        line("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
-        line("ESP toggle=" .. tostring(Config.ArcaneWantedCriminalESP == true)
-            .. " | ESP objects=" .. tostring((function()
-                local count = 0
-                for _ in pairs(wantedCriminalESPObjects) do
-                    count += 1
-                end
-                return count
-            end)()))
-        line("Workspace folders: " .. table.concat(folderCounts, " | "))
-        wantedPosters.refresh(true)
-        local renownTally = {}
-        for _, info in ipairs(npcs) do
-            local renownType = tostring(wantedPosters.getRenownType(info.model) or "none")
-            renownTally[renownType] = (renownTally[renownType] or 0) + 1
-        end
-        local renownParts = {}
-        for renownType, count in pairs(renownTally) do
-            renownParts[#renownParts + 1] = renownType .. "=" .. count
-        end
-        table.sort(renownParts)
-        line("NPC RenownType counts: " .. table.concat(renownParts, ", "))
-
-        -- Criminals far from the player live in RS.UnloadEnemies, not Workspace.
-        local rsFolder = game:GetService("ReplicatedStorage"):FindFirstChild("RS")
-        local unloadEnemies = rsFolder and rsFolder:FindFirstChild("UnloadEnemies")
-        local liveWanted, unloadWanted, titled = 0, 0, {}
-        for _, info in ipairs(npcs) do
-            if wantedPosters.hasWantedTitle(info.model) then
-                liveWanted += 1
-            end
-        end
-        if unloadEnemies then
-            for _, model in ipairs(unloadEnemies:GetChildren()) do
-                if model:IsA("Model") then
-                    local attributes = model:FindFirstChild("Attributes")
-                    local titleValue = attributes and attributes:FindFirstChild("Title")
-                    local isWanted = wantedPosters.matches(model)
-                    if isWanted then
-                        unloadWanted += 1
-                    end
-                    if (titleValue and titleValue:IsA("StringValue") and titleValue.Value ~= "")
-                        or isWanted then
-                        titled[#titled + 1] = ("  %s%s | Title=%s | RenownType=%s"):format(
-                            isWanted and "[WANTED] " or "",
-                            model.Name,
-                            titleValue and tostring(titleValue.Value) or "none",
-                            tostring(wantedPosters.getRenownType(model) or "none")
-                        )
-                    end
-                end
-            end
-        end
-        line(("Wanted Criminal title: in Workspace=%d | in RS.UnloadEnemies=%d (UnloadEnemies %s)"):format(
-            liveWanted,
-            unloadWanted,
-            unloadEnemies and (tostring(#unloadEnemies:GetChildren()) .. " children") or "missing"
-        ))
-        if #titled > 0 then
-            line("UNLOADED NPCs WITH A TITLE:")
-            for index, entry in ipairs(titled) do
-                if index > 40 then
-                    line("  ...")
-                    break
-                end
-                line(entry)
-            end
-        end
-        line("Wanted poster names: " .. (#wantedPosters.list > 0
-            and table.concat(wantedPosters.list, ", ")
-            or "none (carry a Wanted Poster or open the Bounty Book)"))
-        line(("NPC models found: %d | ESP detected: %d | Keyword suspects: %d"):format(
-            #npcs, detectedCount, suspectCount))
-        line("")
-
-        if #playerGuiHits > 0 then
-            line("PLAYERGUI TEXT WITH CRIMINAL KEYWORDS:")
-            for _, hit in ipairs(playerGuiHits) do
-                line("  " .. hit)
-            end
-            line("")
-        end
-
-        local rsHits = {}
-        for _, instance in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
-            if #rsHits >= 40 then
-                break
-            end
-            if findWantedDebugKeyword(instance.Name) then
-                rsHits[#rsHits + 1] = instance.ClassName .. " " .. instance:GetFullName()
-            end
-        end
-        if #rsHits > 0 then
-            line("REPLICATEDSTORAGE NAMES WITH CRIMINAL KEYWORDS:")
-            for _, hit in ipairs(rsHits) do
-                line("  " .. hit)
-            end
-            line("")
-        end
-
-        local detailed = 0
-        for _, info in ipairs(npcs) do
-            local tag = info.detected and "[ESP DETECTED]"
-                or info.suspect and ("[SUSPECT: " .. info.suspect .. "]")
-                or "[npc]"
-            local distanceText = info.distance == math.huge and "?"
-                or tostring(math.floor(info.distance))
-            distanceText = distanceText .. " | RenownType="
-                .. tostring(wantedPosters.getRenownType(info.model) or "none")
-
-            -- Full detail for detected/suspect NPCs and the 15 nearest others.
-            if info.detected or info.suspect or detailed < 15 then
-                if not info.detected and not info.suspect then
-                    detailed += 1
-                end
-                line(("%s %s | dist=%s"):format(tag, info.path, distanceText))
-                for _, detail in ipairs(info.lines) do
-                    line(detail)
-                end
-                line("")
-            else
-                line(("%s %s | dist=%s"):format(tag, info.path, distanceText))
-            end
-        end
-
-        if #npcs == 0 then
-            line("No NPC models with a Humanoid were found in Workspace.")
-        end
-
-        setText(table.concat(out, "\n"))
-    end
-
-    local wantedDebugSection = UI.createSection(
-        miscTab,
-        "Wanted Criminal Debug",
-        230
-    )
-
-    local wantedDebugButton = Instance.new("TextButton")
-    wantedDebugButton.Size = UDim2.new(1, -96, 0, 24)
-    wantedDebugButton.Position = UDim2.fromOffset(10, 40)
-    wantedDebugButton.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
-    wantedDebugButton.BorderSizePixel = 0
-    wantedDebugButton.Text = "SCAN NPCs (WANTED DEBUG)"
-    wantedDebugButton.TextColor3 = Color3.fromRGB(235, 235, 240)
-    wantedDebugButton.Font = Enum.Font.GothamBold
-    wantedDebugButton.TextSize = 10
-    wantedDebugButton.Parent = wantedDebugSection
-    Instance.new("UICorner", wantedDebugButton).CornerRadius = UDim.new(0, 8)
-
-    local wantedCopyButton = Instance.new("TextButton")
-    wantedCopyButton.Size = UDim2.fromOffset(70, 24)
-    wantedCopyButton.Position = UDim2.new(1, -80, 0, 40)
-    wantedCopyButton.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-    wantedCopyButton.BorderSizePixel = 0
-    wantedCopyButton.Text = "COPY"
-    wantedCopyButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-    wantedCopyButton.Font = Enum.Font.GothamBold
-    wantedCopyButton.TextSize = 9
-    wantedCopyButton.Parent = wantedDebugSection
-    Instance.new("UICorner", wantedCopyButton).CornerRadius = UDim.new(0, 6)
-
-    local wantedDebugBox = Instance.new("TextBox")
-    wantedDebugBox.Position = UDim2.fromOffset(8, 72)
-    wantedDebugBox.Size = UDim2.new(1, -16, 0, 150)
-    wantedDebugBox.BackgroundColor3 = Color3.fromRGB(8, 8, 11)
-    wantedDebugBox.BorderSizePixel = 0
-    wantedDebugBox.ClearTextOnFocus = false
-    wantedDebugBox.MultiLine = true
-    wantedDebugBox.TextEditable = false
-    wantedDebugBox.TextWrapped = false
-    wantedDebugBox.TextXAlignment = Enum.TextXAlignment.Left
-    wantedDebugBox.TextYAlignment = Enum.TextYAlignment.Top
-    wantedDebugBox.Font = Enum.Font.Code
-    wantedDebugBox.TextSize = 9
-    wantedDebugBox.TextColor3 = Color3.fromRGB(220, 220, 225)
-    wantedDebugBox.Text = "Stand near a criminal (if any), press SCAN, then COPY."
-    wantedDebugBox.Parent = wantedDebugSection
-    Instance.new("UICorner", wantedDebugBox).CornerRadius = UDim.new(0, 7)
-
-    local lastWantedDebugText = wantedDebugBox.Text
-    local function setWantedDebugText(text)
-        lastWantedDebugText = tostring(text)
-        if #lastWantedDebugText > 150000 then
-            wantedDebugBox.Text = lastWantedDebugText:sub(1, 150000)
-                .. "\n\n[DISPLAY SHORTENED: press COPY for the full report]"
-        else
-            wantedDebugBox.Text = lastWantedDebugText
-        end
-    end
-
-    local wantedDebugRunning = false
-    wantedDebugButton.Activated:Connect(function()
-        if wantedDebugRunning then
-            return
-        end
-        wantedDebugRunning = true
-        wantedDebugButton.Text = "SCANNING..."
-
-        task.spawn(function()
-            local ok, err = xpcall(runWantedCriminalDebug, debug.traceback, setWantedDebugText)
-            if not ok then
-                setWantedDebugText("WANTED DEBUG ERROR\n" .. tostring(err))
-            end
-            wantedDebugRunning = false
-            if wantedDebugButton.Parent then
-                wantedDebugButton.Text = "SCAN NPCs (WANTED DEBUG)"
-            end
-        end)
-    end)
-
-    wantedCopyButton.Activated:Connect(function()
-        local success = false
-        if type(setclipboard) == "function" then
-            success = pcall(setclipboard, lastWantedDebugText)
-        elseif type(toclipboard) == "function" then
-            success = pcall(toclipboard, lastWantedDebugText)
-        end
-
-        wantedCopyButton.Text = success and "COPIED" or "COPY FAIL"
-        task.delay(1.2, function()
-            if wantedCopyButton.Parent then
-                wantedCopyButton.Text = "COPY"
-            end
-        end)
-    end)
-    end)()
 
     local function destroyChestESP(target)
         local data = chestESPObjects[target]
@@ -6034,6 +5164,7 @@ local function createChestESP(target)
         local chestDisplayName = CHEST_DISPLAY_NAMES[chestType] or "Other Chest"
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarChestESP"
         markSolarHubVisual(highlight)
         highlight.Adornee = target
@@ -6474,7 +5605,7 @@ local function createChestESP(target)
     end
 
     local replicatedStorageForStaticChests = game:GetService("ReplicatedStorage")
-    replicatedStorageForStaticChests.DescendantAdded:Connect(function(instance)
+    connectionTracker.connect(replicatedStorageForStaticChests.DescendantAdded, function(instance)
         task.defer(function()
             if not instance or not instance.Parent then
                 return
@@ -6824,7 +5955,7 @@ end
 
 local proximityPromptService = game:GetService("ProximityPromptService")
 
-    proximityPromptService.PromptTriggered:Connect(function(prompt, player)
+    connectionTracker.connect(proximityPromptService.PromptTriggered, function(prompt, player)
         if not isArcaneSessionActive() then
             return
         end
@@ -7308,7 +6439,7 @@ scanAllWorkspaceChests = function()
         "Prompt_Chest",
         "BuriedChests",
     }) do
-        collectionService:GetInstanceAddedSignal(tag):Connect(function(instance)
+        connectionTracker.connect(collectionService:GetInstanceAddedSignal(tag), function(instance)
             if not isArcaneSessionActive() then
                 return
             end
@@ -7337,7 +6468,7 @@ scanAllWorkspaceChests = function()
     -- Arcane can stream/create chest models after the initial scan. Do not
     -- depend on model names or tags in that case: an interaction appearing
     -- inside a generic hidden chest is enough to discover its real parent.
-    workspace.DescendantAdded:Connect(function(instance)
+    connectionTracker.connect(workspace.DescendantAdded, function(instance)
         if not isArcaneSessionActive() then
             return
         end
@@ -7407,6 +6538,7 @@ scanAllWorkspaceChests = function()
         end
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarSideQuestESP"
         markSolarHubVisual(highlight)
         highlight.Adornee = model
@@ -7566,6 +6698,7 @@ scanAllWorkspaceChests = function()
         label.Parent = billboard
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarSideQuestVirtualHighlight"
         markSolarHubVisual(highlight)
         highlight.Adornee = anchor
@@ -7635,6 +6768,7 @@ scanAllWorkspaceChests = function()
         label.Parent = billboard
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarSideQuestLocationHighlight"
         markSolarHubVisual(highlight)
         highlight.Adornee = anchor
@@ -7941,8 +7075,14 @@ scanAllWorkspaceChests = function()
         -- values are the actual NPC spawn CFrames, even without a Humanoid.
         scanWorkspaceNPCRecords()
 
-        -- Keep the older registry scan as a secondary source.
-        scanSideQuestLocationRegistry()
+        -- Keep the older registry scan as a secondary source. NPCLocations
+        -- changes are already handled by its DescendantAdded/Removing
+        -- listeners, so the periodic walk only runs every 15 seconds.
+        local now = os.clock()
+        if now - (Shared.ArcaneSideQuestRegistryScanAt or -math.huge) >= 15 then
+            Shared.ArcaneSideQuestRegistryScanAt = now
+            scanSideQuestLocationRegistry()
+        end
     end
 
     local function markBossDead(model, bossName)
@@ -7970,8 +7110,6 @@ scanAllWorkspaceChests = function()
 
     local function removeModel(model)
         candidateModels[model] = nil
-        destroyWantedCriminalESP(model)
-        wantedCriminalDetectionCache[model] = nil
 
         local bossName = getBossDisplayName(model)
         if bossName then
@@ -8003,6 +7141,7 @@ scanAllWorkspaceChests = function()
         end
 
         local highlight = Instance.new("Highlight")
+        Context.trackHighlight(highlight)
         highlight.Name = "SolarBossESP"
         markSolarHubVisual(highlight)
         highlight.Adornee = model
@@ -8109,11 +7248,6 @@ scanAllWorkspaceChests = function()
         if Config.ArcaneBossESP then
             createESP(model)
         end
-
-        if Config.ArcaneWantedCriminalESP then
-            wantedCriminalCandidates[model] = true
-            createWantedCriminalESP(model)
-        end
     end
 
     -------------------------------------------------
@@ -8121,42 +7255,7 @@ scanAllWorkspaceChests = function()
     -------------------------------------------------
     -- Do not call Workspace.Map:GetDescendants() repeatedly.
     -- That can walk a very large streamed map and freeze the client.
-    local function scanWantedCriminalFolder(folder)
-        if not folder or not Config.ArcaneWantedCriminalESP then
-            return
-        end
-
-        -- Enemies hold models directly; NPCs nest them as NPCs.Name.Name.
-        -- Check two levels instead of walking every body part.
-        local function consider(instance)
-            if not instance:IsA("Model") then
-                return false
-            end
-            -- Known candidates are re-checked by the 2-second ESP loop.
-            if wantedCriminalCandidates[instance] then
-                return true
-            end
-            if instance:FindFirstChildOfClass("Humanoid") then
-                wantedCriminalCandidates[instance] = true
-                createWantedCriminalESP(instance)
-                return true
-            end
-            return false
-        end
-
-        for _, child in ipairs(folder:GetChildren()) do
-            if not consider(child) then
-                for _, grandchild in ipairs(child:GetChildren()) do
-                    consider(grandchild)
-                end
-            end
-        end
-    end
-
     local function scanTargetedWorldSources()
-        scanWantedCriminalFolder(workspace:FindFirstChild("NPCs"))
-        scanWantedCriminalFolder(workspace:FindFirstChild("Enemies"))
-
         local npcFolder = workspace:FindFirstChild("NPCs")
         if npcFolder then
             for _, model in ipairs(npcFolder:GetChildren()) do
@@ -8197,11 +7296,11 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
     local spawningEnemies = objectsFolder and objectsFolder:FindFirstChild("SpawningEnemies")
 
     if spawningEnemies then
-        spawningEnemies.ChildAdded:Connect(function()
+        connectionTracker.connect(spawningEnemies.ChildAdded, function()
             task.defer(refreshBossTemplateRegistry)
         end)
 
-        spawningEnemies.ChildRemoved:Connect(function()
+        connectionTracker.connect(spawningEnemies.ChildRemoved, function()
             task.defer(refreshBossTemplateRegistry)
         end)
     end
@@ -8212,13 +7311,13 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         local npcLocations = seaContent and seaContent:FindFirstChild("NPCLocations")
 
         if npcLocations then
-            npcLocations.DescendantAdded:Connect(function()
+            connectionTracker.connect(npcLocations.DescendantAdded, function()
                 if Config.ArcaneSideQuestESP then
                     task.defer(scanSideQuestLocationRegistry)
                 end
             end)
 
-            npcLocations.DescendantRemoving:Connect(function(instance)
+            connectionTracker.connect(npcLocations.DescendantRemoving, function(instance)
                 if instance:IsA("BasePart")
                     and Config.ArcaneSideQuestESP then
                     task.defer(scanSideQuestLocationRegistry)
@@ -8227,7 +7326,7 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         end
     end
 
-    workspace.DescendantAdded:Connect(function(instance)
+    connectionTracker.connect(workspace.DescendantAdded, function(instance)
         if not isArcaneSessionActive() then
             return
         end
@@ -8278,7 +7377,7 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         end
     end)
 
-    workspace.DescendantRemoving:Connect(function(instance)
+    connectionTracker.connect(workspace.DescendantRemoving, function(instance)
         if not isArcaneSessionActive() then
             return
         end
@@ -8327,9 +7426,6 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
 
     local lastChestFilterSignature = nil
     local lastChestESPEnabled = Config.ArcaneChestESP == true
-    -- Start as false so a saved ON setting still triggers the full-world
-    -- scan on load; otherwise only NPCs/Enemies direct children were checked.
-    local lastWantedCriminalESPEnabled = false
     local targetedScanAccumulator = 0
     local chestScanAccumulator = 0
 
@@ -8351,43 +7447,6 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
         while isArcaneSessionActive() do
             local loopStep = Config.SolarPerformanceMode == true and 0.75 or 0.25
             task.wait(loopStep)
-
-            local wantedCriminalEnabled = Config.ArcaneWantedCriminalESP == true
-            if wantedCriminalEnabled and not lastWantedCriminalESPEnabled then
-                -- Perform one yielding full-world pass when the user enables the
-                -- feature. Bounty NPCs can live outside Workspace.NPCs/Enemies.
-                task.spawn(function()
-                    local ok, err = xpcall(function()
-                        local descendants = workspace:GetDescendants()
-                        for index, instance in ipairs(descendants) do
-                            if not isArcaneSessionActive() then
-                                break
-                            end
-
-                            if instance:IsA("Model")
-                                and instance:FindFirstChildOfClass("Humanoid") then
-                                wantedCriminalCandidates[instance] = true
-                                createWantedCriminalESP(instance)
-                            end
-
-                            if index % 350 == 0 then
-                                task.wait()
-                            end
-                        end
-                    end, debug.traceback)
-
-                    if not ok then
-                        warn("[SolarHub] Wanted Criminal scan failed: " .. tostring(err))
-                    end
-                end)
-            elseif not wantedCriminalEnabled and lastWantedCriminalESPEnabled then
-                for model in pairs(wantedCriminalESPObjects) do
-                    destroyWantedCriminalESP(model)
-                end
-                table.clear(wantedCriminalCandidates)
-                table.clear(wantedCriminalDetectionCache)
-            end
-            lastWantedCriminalESPEnabled = wantedCriminalEnabled
 
             local currentChestFilterSignature = getChestFilterSignature()
             local chestSettingsChanged =
@@ -8424,7 +7483,6 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
                 targetedScanAccumulator = 0
 
                 if Config.ArcaneBossESP
-                    or Config.ArcaneWantedCriminalESP
                     or Config.ArcaneSideQuestESP then
                     pcall(scanTargetedWorldSources)
                 end
@@ -8481,30 +7539,6 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
                 end
             end
 
-            local wantedCriminalDetected = 0
-
-            if Config.ArcaneWantedCriminalESP then
-                for model in pairs(wantedCriminalCandidates) do
-                    if not model.Parent then
-                        wantedCriminalCandidates[model] = nil
-                        wantedCriminalDetectionCache[model] = nil
-                        destroyWantedCriminalESP(model)
-                    else
-                        -- Retry unknown/late-added titles without rescanning the
-                        -- whole Workspace every frame.
-                        createWantedCriminalESP(model)
-                    end
-                end
-
-                for model in pairs(wantedCriminalESPObjects) do
-                    if model.Parent then
-                        wantedCriminalDetected += 1
-                    else
-                        destroyWantedCriminalESP(model)
-                    end
-                end
-            end
-
             local chestDetected = 0
 
             if Config.ArcaneChestESP then
@@ -8527,7 +7561,7 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
 
             statusLabel.Text = ("Boss: %d | Wanted: %d | Chests: %d | Side NPC: %d"):format(
                 detected,
-                wantedCriminalDetected,
+                tonumber(Shared.ArcaneWantedCount) or 0,
                 chestDetected,
                 sideQuestDetected
             )
@@ -8732,53 +7766,6 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
 
     task.spawn(function()
         while isArcaneSessionActive() do
-            task.wait(0.25)
-
-            if Config.ArcaneWantedCriminalESP then
-                local character = Shared.player.Character
-                local playerRoot = character
-                    and character:FindFirstChild("HumanoidRootPart")
-
-                for model, data in pairs(wantedCriminalESPObjects) do
-                    if not model.Parent then
-                        destroyWantedCriminalESP(model)
-                    elseif not isWantedCriminalModel(model) then
-                        destroyWantedCriminalESP(model)
-                    else
-                        local root = getRoot(model)
-                        local humanoid = model:FindFirstChildOfClass("Humanoid")
-
-                        if not root or not humanoid or humanoid.Health <= 0 then
-                            destroyWantedCriminalESP(model)
-                        else
-                            local distanceText = "STUDS: ?"
-
-                            if playerRoot then
-                                distanceText = ("STUDS: %d"):format(
-                                    math.floor((playerRoot.Position - root.Position).Magnitude)
-                                )
-                            end
-
-                            data.label.Text = string.format(
-                                "WANTED CRIMINAL\n%s\nHP: %d/%d | %s",
-                                tostring(humanoid.DisplayName ~= "" and humanoid.DisplayName or model.Name),
-                                math.floor(math.max(0, humanoid.Health)),
-                                math.floor(math.max(0, humanoid.MaxHealth)),
-                                distanceText
-                            )
-                        end
-                    end
-                end
-            else
-                for model in pairs(wantedCriminalESPObjects) do
-                    destroyWantedCriminalESP(model)
-                end
-            end
-        end
-    end)
-
-    task.spawn(function()
-        while isArcaneSessionActive() do
             task.wait(1)
 
             if not Config.ArcaneChestESP
@@ -8908,180 +7895,8 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
     end)
 
 
-    -------------------------------------------------
-    -- UNLOADED WANTED CRIMINALS
-    -------------------------------------------------
-    -- Arcane moves enemies far from the player out of Workspace into
-    -- ReplicatedStorage.RS.UnloadEnemies and brings them back when you get
-    -- close. Show a marker at their stored position so they are visible
-    -- from anywhere, the same way Side Quest NPCs are.
-    ;(function()
-        local markers = {}
-
-        local function destroyMarker(model)
-            local data = markers[model]
-            if not data then
-                return
-            end
-            for _, key in ipairs({"billboard", "highlight", "anchor"}) do
-                if data[key] then
-                    pcall(function()
-                        data[key]:Destroy()
-                    end)
-                end
-            end
-            markers[model] = nil
-        end
-
-        function wantedPosters.destroyUnloadedMarkers()
-            for model in pairs(markers) do
-                destroyMarker(model)
-            end
-        end
-
-        local function getStoredPosition(model)
-            local root = getRoot(model)
-            if root then
-                return root.Position
-            end
-
-            local attributes = model:FindFirstChild("Attributes")
-            local origin = attributes and attributes:FindFirstChild("Origin")
-            if origin and origin:IsA("CFrameValue") then
-                return origin.Value.Position
-            end
-
-            local okPivot, pivot = pcall(function()
-                return model:GetPivot()
-            end)
-            return okPivot and pivot.Position or nil
-        end
-
-        local function getDisplayName(model)
-            local attributes = model:FindFirstChild("Attributes")
-            local displayValue = attributes and attributes:FindFirstChild("DisplayName")
-            if displayValue and displayValue:IsA("StringValue")
-                and displayValue.Value ~= "" then
-                return displayValue.Value
-            end
-            return model.Name
-        end
-
-        local function createMarker(model, position)
-            local anchor = Instance.new("Part")
-            anchor.Name = "SolarWantedCriminalAnchor"
-            markSolarHubVisual(anchor)
-            anchor.Anchored = true
-            anchor.CanCollide = false
-            anchor.CanTouch = false
-            anchor.CanQuery = false
-            anchor.Transparency = 1
-            anchor.Size = Vector3.new(4, 6, 4)
-            anchor.CFrame = CFrame.new(position)
-            anchor.Parent = workspace
-
-            local highlight = Instance.new("Highlight")
-            highlight.Name = "SolarWantedCriminalAnchorHighlight"
-            markSolarHubVisual(highlight)
-            highlight.Adornee = anchor
-            highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-            highlight.FillColor = Color3.fromRGB(210, 45, 78)
-            highlight.OutlineColor = Color3.fromRGB(255, 105, 135)
-            highlight.FillTransparency = 0.78
-            highlight.OutlineTransparency = 0
-            highlight.Parent = workspace
-
-            local billboard = Instance.new("BillboardGui")
-            billboard.Name = "SolarWantedCriminalESPInfo"
-            markSolarHubVisual(billboard)
-            billboard.Adornee = anchor
-            billboard.AlwaysOnTop = true
-            billboard.MaxDistance = 0
-            billboard.Size = UDim2.fromOffset(270, 60)
-            billboard.StudsOffset = Vector3.new(0, 4.2, 0)
-            billboard.Parent = Shared.playerGui
-
-            local label = Instance.new("TextLabel")
-            label.BackgroundTransparency = 1
-            label.Size = UDim2.fromScale(1, 1)
-            label.Font = Enum.Font.GothamBold
-            label.TextColor3 = Color3.fromRGB(255, 105, 135)
-            label.TextStrokeTransparency = 0.2
-            label.TextSize = 13
-            label.TextWrapped = true
-            label.Text = "WANTED CRIMINAL"
-            label.Parent = billboard
-
-            markers[model] = {
-                anchor = anchor,
-                highlight = highlight,
-                billboard = billboard,
-                label = label,
-            }
-        end
-
-        task.spawn(function()
-            local scanAccumulator = math.huge
-            while isArcaneSessionActive() do
-                task.wait(0.5)
-
-                if not Config.ArcaneWantedCriminalESP then
-                    wantedPosters.destroyUnloadedMarkers()
-                    scanAccumulator = math.huge
-                else
-                    local rs = game:GetService("ReplicatedStorage"):FindFirstChild("RS")
-                    local unloadEnemies = rs and rs:FindFirstChild("UnloadEnemies")
-
-                    -- Drop markers for criminals that loaded back into
-                    -- Workspace (the live ESP takes over) or were removed.
-                    for model in pairs(markers) do
-                        if not unloadEnemies
-                            or not model:IsDescendantOf(unloadEnemies) then
-                            destroyMarker(model)
-                        end
-                    end
-
-                    scanAccumulator += 0.5
-                    if unloadEnemies and scanAccumulator >= 3 then
-                        scanAccumulator = 0
-                        for _, model in ipairs(unloadEnemies:GetChildren()) do
-                            if model:IsA("Model")
-                                and not markers[model]
-                                and wantedPosters.matches(model) then
-                                local position = getStoredPosition(model)
-                                if position then
-                                    pcall(createMarker, model, position)
-                                end
-                            end
-                        end
-                    end
-
-                    local character = Shared.player and Shared.player.Character
-                    local playerRoot = character
-                        and character:FindFirstChild("HumanoidRootPart")
-                    for model, data in pairs(markers) do
-                        local position = getStoredPosition(model)
-                        if position then
-                            data.anchor.CFrame = CFrame.new(position)
-                        end
-                        local distanceText = "?"
-                        if playerRoot then
-                            distanceText = tostring(math.floor(
-                                (playerRoot.Position - data.anchor.Position).Magnitude
-                            ))
-                        end
-                        data.label.Text = ("WANTED CRIMINAL\n%s\nSTUDS: %s (far)"):format(
-                            getDisplayName(model),
-                            distanceText
-                        )
-                    end
-                end
-            end
-            wantedPosters.destroyUnloadedMarkers()
-        end)
-    end)()
-
     local function cleanupArcaneSession()
+        connectionTracker.disconnectAll()
         stopAntiAFK()
 
         -- Always restore original client visuals before this session is torn down.
@@ -9104,15 +7919,6 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
 
         for model in pairs(espObjects) do
             destroyESP(model)
-        end
-
-        for model in pairs(wantedCriminalESPObjects) do
-            destroyWantedCriminalESP(model)
-        end
-        table.clear(wantedCriminalCandidates)
-        table.clear(wantedCriminalDetectionCache)
-        if wantedPosters.destroyUnloadedMarkers then
-            pcall(wantedPosters.destroyUnloadedMarkers)
         end
 
         for model in pairs(sideQuestESPObjects) do

@@ -1,0 +1,64 @@
+name: Pin loader to new game modules
+
+# Loader.lua downloads the Arcane Odyssey and Murder Mystery 2 modules from a
+# fixed commit (ARCANE_SOURCE_REF / MURDER_MYSTERY_2_SOURCE_REF) so players
+# never get a mix of old and new files. After a change to those modules lands
+# on main, point the loader at that commit automatically, so nobody has to
+# remember to edit the pin by hand.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Arcane.lua"
+      - "ArcaneMisc.lua"
+      - "ArcaneFarming.lua"
+      - "ArcaneTools.lua"
+      - "ArcaneWanted.lua"
+      - "UI.lua"
+      - "MurderMystery2.lua"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pin-loader-refs
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Update pins
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            changed=$(git ls-files)
+          else
+            changed=$(git diff --name-only "$BEFORE" "$SHA")
+          fi
+          echo "Changed files:"; echo "$changed"
+
+          if echo "$changed" | grep -qE '^(Arcane|ArcaneMisc|ArcaneFarming|ArcaneTools|ArcaneWanted|UI)\.lua$'; then
+            sed -i -E "s/^local ARCANE_SOURCE_REF = \"[0-9a-f]+\"/local ARCANE_SOURCE_REF = \"$SHA\"/" Loader.lua
+          fi
+          if echo "$changed" | grep -qE '^MurderMystery2\.lua$'; then
+            sed -i -E "s/^local MURDER_MYSTERY_2_SOURCE_REF = \"[0-9a-f]+\"/local MURDER_MYSTERY_2_SOURCE_REF = \"$SHA\"/" Loader.lua
+          fi
+
+          if git diff --quiet -- Loader.lua; then
+            echo "Pins already up to date."
+            exit 0
+          fi
+
+          git diff -- Loader.lua
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Pin loader to ${SHA:0:7}" -- Loader.lua
+          git push origin HEAD:main

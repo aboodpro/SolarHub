@@ -1,0 +1,63 @@
+name: Luau compile check
+
+# Compiles every Lua file with the Luau compiler so syntax errors fail here
+# instead of breaking the script for players. The official compiler accepts
+# more locals per function than the script executor does, so a separate step
+# keeps each module's Init function under the limit that broke loading.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Luau
+        run: |
+          curl -sSL -o luau.zip https://github.com/luau-lang/luau/releases/latest/download/luau-ubuntu.zip
+          mkdir -p "$RUNNER_TEMP/luau"
+          unzip -oq luau.zip -d "$RUNNER_TEMP/luau"
+          chmod +x "$RUNNER_TEMP/luau/"*
+          echo "$RUNNER_TEMP/luau" >> "$GITHUB_PATH"
+
+      - name: Self-test (the checks must reject broken code)
+        run: |
+          printf 'local x = (\n' > selftest-syntax.lua
+          if luau-compile --binary selftest-syntax.lua > /dev/null 2> selftest-errors.txt \
+            && [ ! -s selftest-errors.txt ]; then
+            echo "::error::Self-test failed: a syntax error compiled"; exit 1
+          fi
+          # Commit 7614a7b is the ArcaneMisc.lua that stopped the Arcane
+          # script from loading in the executor (205 locals in Init).
+          git show 7614a7b610a599488af01fb4b3ff2a7808f8831b:ArcaneMisc.lua > selftest-arcane-7614a7b.lua
+          if python3 .github/scripts/count_init_locals.py selftest-arcane-7614a7b.lua > /dev/null; then
+            echo "::error::Self-test failed: the local-count check accepted 7614a7b"; exit 1
+          fi
+          echo "Self-tests passed: syntax error and 7614a7b were both rejected."
+          rm -f selftest-*.lua selftest-errors.txt
+
+      - name: Check Init local counts (executor limit)
+        run: python3 .github/scripts/count_init_locals.py $(git ls-files '*.lua')
+
+      - name: Compile all Lua files
+        run: |
+          failed=0
+          for file in $(git ls-files '*.lua'); do
+            if ! luau-compile --binary "$file" > /dev/null 2> compile-errors.txt \
+              || [ -s compile-errors.txt ]; then
+              echo "::error file=$file::$(head -c 2000 compile-errors.txt)"
+              cat compile-errors.txt
+              failed=1
+            else
+              echo "OK  $file"
+            fi
+          done
+          exit $failed
