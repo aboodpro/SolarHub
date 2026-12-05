@@ -1,0 +1,41 @@
+name: Luau compile check
+
+# Compiles every Lua file with the Luau compiler Roblox uses, so syntax
+# errors and limits such as "Out of local registers" (more than 200 locals
+# in one function) fail here instead of breaking the script for players.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Luau
+        run: |
+          curl -sSL -o luau.zip https://github.com/luau-lang/luau/releases/latest/download/luau-ubuntu.zip
+          mkdir -p "$RUNNER_TEMP/luau"
+          unzip -oq luau.zip -d "$RUNNER_TEMP/luau"
+          chmod +x "$RUNNER_TEMP/luau/"*
+          echo "$RUNNER_TEMP/luau" >> "$GITHUB_PATH"
+
+      - name: Compile all Lua files
+        run: |
+          failed=0
+          for file in $(git ls-files '*.lua'); do
+            if ! luau-compile --binary "$file" > /dev/null 2> compile-errors.txt \
+              || [ -s compile-errors.txt ]; then
+              echo "::error file=$file::$(head -c 2000 compile-errors.txt)"
+              cat compile-errors.txt
+              failed=1
+            else
+              echo "OK  $file"
+            fi
+          done
+          exit $failed
