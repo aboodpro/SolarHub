@@ -5019,6 +5019,107 @@ function ArcaneMisc.Init(Shared, UI, Context)
             or object:FindFirstAncestor("SolarBossESPInfo") ~= nil
     end
 
+    -- Arcane marks a wanted criminal by name on a Wanted Poster: the tool's
+    -- ToolTip reads "<Name>'s Wanted Poster" and the NPC spawns in
+    -- Workspace.Enemies under that name. Nothing on the NPC itself says so.
+    local wantedPosters = {names = {}, list = {}, refreshedAt = -math.huge}
+
+    function wantedPosters.addName(rawName)
+        local name = tostring(rawName or "")
+        -- "Jorund's Wanted Poster" -> "Jorund"
+        local cut = name:lower():find("wanted poster", 1, true)
+        if cut then
+            name = name:sub(1, cut - 1)
+        end
+        name = name:gsub("%s+$", "")
+        if name:sub(-2) == "'s" then
+            name = name:sub(1, -3)
+        elseif name:sub(-4) == "\u{2019}s" then
+            name = name:sub(1, -5)
+        end
+        name = name:gsub("^%s+", ""):gsub("%s+$", "")
+        local key = normalizeName(name)
+        if key ~= "" and key ~= "wantedposter" and not wantedPosters.names[key] then
+            wantedPosters.names[key] = name
+            wantedPosters.list[#wantedPosters.list + 1] = name
+        end
+    end
+
+    function wantedPosters.refresh(force)
+        local now = os.clock()
+        if not force and now - wantedPosters.refreshedAt < 2 then
+            return wantedPosters.names
+        end
+        wantedPosters.refreshedAt = now
+        wantedPosters.names = {}
+        wantedPosters.list = {}
+
+        local function readTools(container)
+            if not container then
+                return
+            end
+            for _, tool in ipairs(container:GetChildren()) do
+                if tool:IsA("Tool")
+                    and normalizeName(tool.Name):find("wantedposter", 1, true) then
+                    local tip = tostring(tool.ToolTip or "")
+                    if tip:lower():find("wanted poster", 1, true) then
+                        wantedPosters.addName(tip)
+                    end
+                end
+            end
+        end
+
+        local player = Shared.player
+        if player then
+            readTools(player:FindFirstChildOfClass("Backpack"))
+            readTools(player.Character)
+        end
+
+        -- Open Bounty Book / bounty board UIs show posters with a "Criminal"
+        -- label. "CriminalPlr" is the player-poster variant and is skipped.
+        if Shared.playerGui then
+            for _, label in ipairs(Shared.playerGui:GetDescendants()) do
+                if label:IsA("TextLabel")
+                    and label.Name == "Criminal"
+                    and label.Parent
+                    and label.Parent.Name == "Poster"
+                    and label.Visible then
+                    wantedPosters.addName(label.Text)
+                end
+            end
+        end
+
+        return wantedPosters.names
+    end
+
+    function wantedPosters.matches(model)
+        local names = wantedPosters.refresh(false)
+        if next(names) == nil then
+            return false
+        end
+
+        if names[normalizeName(model.Name)] then
+            return true
+        end
+
+        local attributes = model:FindFirstChild("Attributes")
+        local displayValue = attributes and attributes:FindFirstChild("DisplayName")
+        if displayValue and displayValue:IsA("StringValue")
+            and names[normalizeName(displayValue.Value)] then
+            return true
+        end
+
+        local head = model:FindFirstChild("Head")
+        local overhead = head and head:FindFirstChild("Overhead")
+        local playerLabel = overhead and overhead:FindFirstChild("Player")
+        if playerLabel and playerLabel:IsA("TextLabel")
+            and names[normalizeName(playerLabel.Text)] then
+            return true
+        end
+
+        return false
+    end
+
     local function isWantedCriminalModel(model)
         if not model or not model.Parent or not model:IsA("Model") then
             return false
@@ -5027,6 +5128,14 @@ function ArcaneMisc.Init(Shared, UI, Context)
         -- Never treat real players as wanted NPCs.
         if game:GetService("Players"):GetPlayerFromCharacter(model) then
             return false
+        end
+
+        if wantedPosters.matches(model) then
+            wantedCriminalDetectionCache[model] = {
+                isWanted = true,
+                checkedAt = os.clock(),
+            }
+            return true
         end
 
         local now = os.clock()
@@ -5506,7 +5615,7 @@ function ArcaneMisc.Init(Shared, UI, Context)
                 .. (folder and tostring(#folder:GetChildren()) or "missing")
         end
 
-        line("WANTED CRIMINAL DEBUG v1")
+        line("WANTED CRIMINAL DEBUG v2")
         line("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
         line("ESP toggle=" .. tostring(Config.ArcaneWantedCriminalESP == true)
             .. " | ESP objects=" .. tostring((function()
@@ -5517,6 +5626,10 @@ function ArcaneMisc.Init(Shared, UI, Context)
                 return count
             end)()))
         line("Workspace folders: " .. table.concat(folderCounts, " | "))
+        wantedPosters.refresh(true)
+        line("Wanted poster names: " .. (#wantedPosters.list > 0
+            and table.concat(wantedPosters.list, ", ")
+            or "none (carry a Wanted Poster or open the Bounty Book)"))
         line(("NPC models found: %d | ESP detected: %d | Keyword suspects: %d"):format(
             #npcs, detectedCount, suspectCount))
         line("")
@@ -7901,13 +8014,29 @@ scanAllWorkspaceChests = function()
             return
         end
 
-        -- Models grouped in sub-folders were never reached by GetChildren().
-        for _, instance in ipairs(folder:GetDescendants()) do
-            if instance:IsA("Model")
-                and not wantedCriminalCandidates[instance]
-                and instance:FindFirstChildOfClass("Humanoid") then
+        -- Enemies hold models directly; NPCs nest them as NPCs.Name.Name.
+        -- Check two levels instead of walking every body part.
+        local function consider(instance)
+            if not instance:IsA("Model") then
+                return false
+            end
+            -- Known candidates are re-checked by the 2-second ESP loop.
+            if wantedCriminalCandidates[instance] then
+                return true
+            end
+            if instance:FindFirstChildOfClass("Humanoid") then
                 wantedCriminalCandidates[instance] = true
                 createWantedCriminalESP(instance)
+                return true
+            end
+            return false
+        end
+
+        for _, child in ipairs(folder:GetChildren()) do
+            if not consider(child) then
+                for _, grandchild in ipairs(child:GetChildren()) do
+                    consider(grandchild)
+                end
             end
         end
     end
