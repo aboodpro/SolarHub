@@ -28,7 +28,7 @@ jobs:
       - name: Self-test (the check must reject broken code)
         run: |
           printf 'local x = (\n' > selftest-syntax.lua
-          python3 -c "print('local function f()'); [print(f'local v{i} = {i}') for i in range(205)]; print('end')" > selftest-locals.lua
+          python3 -c "print('local function f()'); [print(f'local v{i} = math.random()') for i in range(205)]; print('end')" > selftest-locals.lua
           for file in selftest-syntax.lua selftest-locals.lua; do
             if luau-compile --binary "$file" > /dev/null 2> selftest-errors.txt \
               && [ ! -s selftest-errors.txt ]; then

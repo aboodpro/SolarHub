@@ -87,6 +87,15 @@ function Arcane.Init(Shared, UI, Modules)
     end
 
     Modules.Misc.Init(Shared, UI, Context)
+
+    -- Wanted Criminal ESP lives in its own module. A failure there must not
+    -- take down the rest of the Arcane features.
+    if Modules.Wanted and type(Modules.Wanted.Init) == "function" then
+        local ok, err = pcall(Modules.Wanted.Init, Shared, UI, Context)
+        if not ok then
+            warn("[Arcane] ArcaneWanted failed: " .. tostring(err))
+        end
+    end
     Modules.Farming.Init(Shared, UI, Context)
 
     if Modules.Tools and type(Modules.Tools.Init) == "function" then
