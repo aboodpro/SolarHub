@@ -5003,8 +5003,29 @@ function ArcaneMisc.Init(Shared, UI, Context)
                 and normalized:find("criminal", 1, true) ~= nil)
     end
 
+    local function isWantedTitleText(value)
+        -- Overhead titles are often just "Criminal" or "Wanted" on their own.
+        local normalized = normalizeName(value)
+        return normalized == "criminal"
+            or normalized == "wanted"
+            or normalized:sub(1, 8) == "criminal"
+            or normalized:sub(1, 6) == "wanted"
+    end
+
+    local function isOwnSolarVisual(object)
+        local name = tostring(object.Name)
+        return name:sub(1, 5) == "Solar"
+            or object:FindFirstAncestor("SolarWantedCriminalESPInfo") ~= nil
+            or object:FindFirstAncestor("SolarBossESPInfo") ~= nil
+    end
+
     local function isWantedCriminalModel(model)
         if not model or not model.Parent or not model:IsA("Model") then
+            return false
+        end
+
+        -- Never treat real players as wanted NPCs.
+        if game:GetService("Players"):GetPlayerFromCharacter(model) then
             return false
         end
 
@@ -5053,11 +5074,16 @@ function ArcaneMisc.Init(Shared, UI, Context)
         end
 
         for _, descendant in ipairs(model:GetDescendants()) do
-            objectsToCheck[#objectsToCheck + 1] = descendant
-            if descendant:IsA("TextLabel")
-                or descendant:IsA("TextButton")
-                or descendant:IsA("TextBox") then
-                allModelText[#allModelText + 1] = tostring(descendant.Text)
+            if not isOwnSolarVisual(descendant) then
+                objectsToCheck[#objectsToCheck + 1] = descendant
+                if descendant:IsA("TextLabel")
+                    or descendant:IsA("TextButton")
+                    or descendant:IsA("TextBox") then
+                    allModelText[#allModelText + 1] = tostring(descendant.Text)
+                    if isWantedTitleText(descendant.Text) then
+                        wanted = true
+                    end
+                end
             end
         end
 
@@ -5170,14 +5196,18 @@ function ArcaneMisc.Init(Shared, UI, Context)
 
                     if adorneeModel == model then
                         local parts = {}
+                        local titleMatch = false
                         for _, descendant in ipairs(gui:GetDescendants()) do
                             if descendant:IsA("TextLabel")
                                 or descendant:IsA("TextButton")
                                 or descendant:IsA("TextBox") then
                                 parts[#parts + 1] = tostring(descendant.Text)
+                                if isWantedTitleText(descendant.Text) then
+                                    titleMatch = true
+                                end
                             end
                         end
-                        if hasWantedCriminalText(table.concat(parts, " ")) then
+                        if titleMatch or hasWantedCriminalText(table.concat(parts, " ")) then
                             wanted = true
                             break
                         end
@@ -7486,7 +7516,26 @@ scanAllWorkspaceChests = function()
     -------------------------------------------------
     -- Do not call Workspace.Map:GetDescendants() repeatedly.
     -- That can walk a very large streamed map and freeze the client.
+    local function scanWantedCriminalFolder(folder)
+        if not folder or not Config.ArcaneWantedCriminalESP then
+            return
+        end
+
+        -- Models grouped in sub-folders were never reached by GetChildren().
+        for _, instance in ipairs(folder:GetDescendants()) do
+            if instance:IsA("Model")
+                and not wantedCriminalCandidates[instance]
+                and instance:FindFirstChildOfClass("Humanoid") then
+                wantedCriminalCandidates[instance] = true
+                createWantedCriminalESP(instance)
+            end
+        end
+    end
+
     local function scanTargetedWorldSources()
+        scanWantedCriminalFolder(workspace:FindFirstChild("NPCs"))
+        scanWantedCriminalFolder(workspace:FindFirstChild("Enemies"))
+
         local npcFolder = workspace:FindFirstChild("NPCs")
         if npcFolder then
             for _, model in ipairs(npcFolder:GetChildren()) do
@@ -7657,7 +7706,9 @@ local replicatedStorage = game:GetService("ReplicatedStorage")
 
     local lastChestFilterSignature = nil
     local lastChestESPEnabled = Config.ArcaneChestESP == true
-    local lastWantedCriminalESPEnabled = Config.ArcaneWantedCriminalESP == true
+    -- Start as false so a saved ON setting still triggers the full-world
+    -- scan on load; otherwise only NPCs/Enemies direct children were checked.
+    local lastWantedCriminalESPEnabled = false
     local targetedScanAccumulator = 0
     local chestScanAccumulator = 0
 
