@@ -436,9 +436,13 @@ function ArcaneWanted.Init(Shared, UI, Context)
             for _, child in ipairs(folder:GetChildren()) do
                 if child:IsA("Model") then
                     callback(child)
-                elseif child:IsA("Folder") then
+                end
+                -- Workspace.NPCs nests the character inside a record of the
+                -- same name (NPCs.Warren.Warren), so look one level down too.
+                if child:IsA("Model") or child:IsA("Folder") then
                     for _, grandchild in ipairs(child:GetChildren()) do
-                        if grandchild:IsA("Model") then
+                        if grandchild:IsA("Model")
+                            and grandchild:FindFirstChildOfClass("Humanoid") then
                             callback(grandchild)
                         end
                     end
