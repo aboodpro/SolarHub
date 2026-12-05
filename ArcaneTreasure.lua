@@ -213,6 +213,580 @@ function ArcaneTreasure.Init(Shared, UI, Context)
     end
 
     -------------------------------------------------
+    -- TREASURE CHART SOLVER
+    --
+    -- A Treasure Chart only stores text: per spot a StringValue
+    -- TextN with children ISN (island) and DIR (compass direction),
+    -- and the sentence carries distance from the island center,
+    -- ground type and height. The buried treasure sits on a map
+    -- Part, so we read the island's Parts and keep the ones that
+    -- match every clue, then mark that area in green.
+    -------------------------------------------------
+
+    local solver = {}
+
+    solver.DIRECTIONS = {
+        n = 0, nne = 22.5, ne = 45, ene = 67.5,
+        e = 90, ese = 112.5, se = 135, sse = 157.5,
+        s = 180, ssw = 202.5, sw = 225, wsw = 247.5,
+        w = 270, wnw = 292.5, nw = 315, nnw = 337.5,
+    }
+    solver.DIRECTION_WORDS = {
+        north = "n", south = "s", east = "e", west = "w",
+        northeast = "ne", northwest = "nw", southeast = "se", southwest = "sw",
+    }
+    -- Sector half-width: 16-point compass (11.25) plus a small margin.
+    solver.ANGLE_TOLERANCE = 17
+
+    -- Distance from the center as a fraction of the island's extent in
+    -- that direction. Bands overlap on purpose.
+    solver.DISTANCE_BANDS = {
+        near = {0, 0.38},
+        mid = {0.22, 0.78},
+        far = {0.6, 1.2},
+    }
+    -- Height between the island's lowest (0) and highest (1) ground.
+    solver.HEIGHT_BANDS = {
+        sea = {0, 0.14},
+        low = {0, 0.4},
+        mid = {0.25, 0.7},
+        high = {0.5, 1.01},
+    }
+    solver.GROUND_MATERIALS = {
+        sand = {Sand = true, Sandstone = true},
+        snow = {Snow = true, Glacier = true, Ice = true},
+        ground = {Grass = true, LeafyGrass = true, Ground = true, Mud = true},
+    }
+    -- Group names the map uses for ground pieces (e.g. "Fragmentable.Grass").
+    solver.GROUND_NAMES = {
+        sand = {"sand", "beach"},
+        snow = {"snow", "ice", "glacier"},
+        ground = {"grass", "ground", "dirt", "soil"},
+    }
+    -- Never something you dig in.
+    solver.EXCLUDED_MATERIALS = {
+        Wood = true, WoodPlanks = true, Metal = true, DiamondPlate = true,
+        CorrodedMetal = true, Glass = true, Neon = true, ForceField = true,
+        Fabric = true, Brick = true, Foil = true, Water = true, Plaster = true,
+        Cardboard = true, Carpet = true, Leather = true, Rubber = true,
+        RoofShingles = true, ClayRoofTiles = true, CeramicTiles = true,
+    }
+
+    function solver.parseDirection(text)
+        local letters = {}
+        for word in tostring(text or ""):lower():gmatch("%a+") do
+            local short = solver.DIRECTION_WORDS[word]
+            if short then
+                letters[#letters + 1] = short
+            end
+        end
+        local key = table.concat(letters)
+        return solver.DIRECTIONS[key] and key or nil
+    end
+
+    function solver.parseClue(text)
+        local lowered = tostring(text or ""):lower()
+        local clue = {distance = {}, height = {}, ground = {}}
+
+        if lowered:find("few paces", 1, true) or lowered:find("slightly", 1, true)
+            or lowered:find("not too far", 1, true) or lowered:find("%f[%a]short%f[%A]")
+            or lowered:find("close to the center", 1, true)
+            or lowered:find("near the center", 1, true) then
+            clue.distance.near = true
+        end
+        if lowered:find("midway", 1, true) or lowered:find("halfway", 1, true)
+            or lowered:find("half way", 1, true) or lowered:find("middle", 1, true) then
+            clue.distance.mid = true
+        end
+        if lowered:find("%f[%a]edge%f[%A]") or lowered:find("far ", 1, true)
+            or lowered:find("outskirt", 1, true) or lowered:find("furthest", 1, true)
+            or lowered:find("farthest", 1, true) or lowered:find("border", 1, true)
+            or lowered:find("boundary", 1, true) or lowered:find("coast", 1, true) then
+            clue.distance.far = true
+        end
+
+        if lowered:find("sea level", 1, true) or lowered:find("water level", 1, true) then
+            clue.height.sea = true
+        end
+        if lowered:find("%f[%a]low%f[%A]") or lowered:find("%f[%a]lower%f[%A]") then
+            clue.height.low = true
+        end
+        if lowered:find("moderate", 1, true) or lowered:find("medium", 1, true)
+            or lowered:find("mid%-height") or lowered:find("average height", 1, true) then
+            clue.height.mid = true
+        end
+        if lowered:find("high", 1, true) or lowered:find("perched", 1, true)
+            or lowered:find("cliff", 1, true) or lowered:find("peak", 1, true)
+            or lowered:find("summit", 1, true) or lowered:find("above the terrain", 1, true) then
+            clue.height.high = true
+        end
+
+        if lowered:find("sand", 1, true) then
+            clue.ground.sand = true
+        end
+        if lowered:find("snow", 1, true) or lowered:find("%f[%a]ice%f[%A]") then
+            clue.ground.snow = true
+        end
+        if lowered:find("in the ground", 1, true) or lowered:find("grass", 1, true)
+            or lowered:find("dirt", 1, true) or lowered:find("soil", 1, true) then
+            clue.ground.ground = true
+        end
+        return clue
+    end
+
+    -- Every spot of a chart: {index, text, island, direction}.
+    function solver.readChartSpots(tool)
+        local spots = {}
+        for index = 1, 10 do
+            local value = tool:FindFirstChild("Text" .. index)
+            if value and value:IsA("StringValue") and value.Value ~= "" then
+                local isn = value:FindFirstChild("ISN")
+                local dir = value:FindFirstChild("DIR")
+                spots[#spots + 1] = {
+                    index = index,
+                    value = value,
+                    text = value.Value,
+                    island = isn and isn.Value or "",
+                    direction = dir and dir.Value or "",
+                }
+            end
+        end
+        return spots
+    end
+
+    function solver.islandRoots()
+        local roots = {}
+        local map = workspace:FindFirstChild("Map")
+        if map then
+            roots[#roots + 1] = map
+            local seaContent = map:FindFirstChild("SeaContent")
+            if seaContent then
+                roots[#roots + 1] = seaContent
+            end
+        end
+        local rs = game:GetService("ReplicatedStorage"):FindFirstChild("RS")
+        local unload = rs and rs:FindFirstChild("UnloadIslands")
+        if unload then
+            roots[#roots + 1] = unload
+        end
+        local unload2 = game:GetService("ReplicatedStorage"):FindFirstChild("UnloadIslands")
+        if unload2 then
+            roots[#roots + 1] = unload2
+        end
+        return roots
+    end
+
+    -- The island model plus its "<Island>_Surrounding" model, wherever
+    -- the game keeps them right now (loaded in Map or unloaded in RS).
+    function solver.findIsland(name)
+        local wanted = normalizeName(name)
+        if wanted == "" then
+            return {}
+        end
+        local exact, surrounding, partial = {}, {}, {}
+        for _, root in ipairs(solver.islandRoots()) do
+            for _, child in ipairs(root:GetChildren()) do
+                local key = normalizeName(child.Name)
+                if key == wanted then
+                    exact[#exact + 1] = child
+                elseif key == wanted .. "surrounding" or key == wanted .. "surroundings" then
+                    surrounding[#surrounding + 1] = child
+                elseif key:find(wanted, 1, true) == 1 and #key <= #wanted + 12 then
+                    partial[#partial + 1] = child
+                end
+            end
+        end
+        local models = #exact > 0 and exact or partial
+        for _, model in ipairs(surrounding) do
+            models[#models + 1] = model
+        end
+        return models
+    end
+
+    -- Which world direction is north. Checked from the Northern and
+    -- Southern Jaws when both exist, otherwise Roblox's usual -Z.
+    function solver.northVector()
+        if solver.cachedNorth then
+            return solver.cachedNorth, solver.cachedNorthSource
+        end
+        local function center(models)
+            for _, model in ipairs(models) do
+                local ok, cframe = pcall(function()
+                    return model:GetBoundingBox()
+                end)
+                if ok then
+                    return cframe.Position
+                end
+            end
+            return nil
+        end
+        local north = center(solver.findIsland("The Northern Jaws"))
+            or center(solver.findIsland("Northern Jaws"))
+        local south = center(solver.findIsland("The Southern Jaws"))
+            or center(solver.findIsland("Southern Jaws"))
+        if north and south and math.abs(north.Z - south.Z) > 100 then
+            solver.cachedNorth = Vector3.new(0, 0, north.Z < south.Z and -1 or 1)
+            solver.cachedNorthSource = "Jaws"
+        else
+            solver.cachedNorth = Vector3.new(0, 0, -1)
+            solver.cachedNorthSource = "default -Z"
+        end
+        return solver.cachedNorth, solver.cachedNorthSource
+    end
+
+    function solver.bearing(offset)
+        local north = solver.northVector()
+        local east = Vector3.new(-north.Z, 0, 0)
+        local degrees = math.deg(math.atan2(offset:Dot(east), offset:Dot(north)))
+        return degrees % 360
+    end
+
+    local function angleGap(a, b)
+        local gap = math.abs(a - b) % 360
+        return gap > 180 and 360 - gap or gap
+    end
+
+    local function percentile(list, fraction)
+        if #list == 0 then
+            return 0
+        end
+        table.sort(list)
+        local index = math.clamp(math.floor(#list * fraction + 0.5), 1, #list)
+        return list[index]
+    end
+
+    -- Collects the island's ground Parts once and works out its center,
+    -- lowest and highest ground. Cached per island name.
+    solver.islandCache = {}
+
+    function solver.analyzeIsland(name)
+        local cached = solver.islandCache[name]
+        if cached and os.clock() - cached.at < 60 then
+            return cached
+        end
+        local models = solver.findIsland(name)
+        if #models == 0 then
+            return nil
+        end
+
+        local parts = {}
+        local xs, zs, tops = {}, {}, {}
+        local scanned = 0
+        for _, model in ipairs(models) do
+            for _, object in ipairs(model:GetDescendants()) do
+                scanned += 1
+                if scanned % 1500 == 0 then
+                    task.wait()
+                end
+                if object:IsA("BasePart") and object.Transparency < 0.95
+                    and object.CanCollide
+                    and not solver.EXCLUDED_MATERIALS[object.Material.Name]
+                    and object.Size.X >= 3 and object.Size.Z >= 3
+                    and object.Size.Magnitude < 3000
+                    and not object.Parent:FindFirstChildOfClass("Humanoid") then
+                    local top = object.Position.Y + math.abs(object.CFrame.UpVector.Y) * object.Size.Y / 2
+                    -- Ground type from the material, or from the folder
+                    -- names above the part ("...Grass.Part").
+                    local kinds = {}
+                    local material = object.Material.Name
+                    for ground, materials in pairs(solver.GROUND_MATERIALS) do
+                        if materials[material] then
+                            kinds[ground] = true
+                        end
+                    end
+                    local path = (object.Name .. " " .. object.Parent.Name .. " "
+                        .. (object.Parent.Parent and object.Parent.Parent.Name or "")):lower()
+                    for ground, names in pairs(solver.GROUND_NAMES) do
+                        for _, word in ipairs(names) do
+                            if path:find(word, 1, true) then
+                                kinds[ground] = true
+                            end
+                        end
+                    end
+                    parts[#parts + 1] = {
+                        part = object,
+                        top = top,
+                        material = material,
+                        kinds = kinds,
+                        blocked = object:FindFirstChild("NoTreasureSpot") ~= nil,
+                    }
+                    xs[#xs + 1] = object.Position.X
+                    zs[#zs + 1] = object.Position.Z
+                    tops[#tops + 1] = top
+                end
+            end
+        end
+        if #parts == 0 then
+            return nil
+        end
+
+        local minX, maxX = percentile(xs, 0.02), percentile(xs, 0.98)
+        local minZ, maxZ = percentile(zs, 0.02), percentile(zs, 0.98)
+        local info = {
+            at = os.clock(),
+            name = name,
+            models = models,
+            parts = parts,
+            center = Vector3.new((minX + maxX) / 2, 0, (minZ + maxZ) / 2),
+            lowTop = percentile(tops, 0.03),
+            highTop = percentile(tops, 0.98),
+        }
+
+        -- How far the island reaches in each 16-point direction.
+        info.reach = {}
+        for _, entry in ipairs(parts) do
+            local offset = Vector3.new(entry.part.Position.X - info.center.X, 0,
+                entry.part.Position.Z - info.center.Z)
+            entry.distance = offset.Magnitude + math.max(entry.part.Size.X, entry.part.Size.Z) / 2
+            entry.bearing = solver.bearing(offset)
+            entry.height = (entry.top - info.lowTop) / math.max(info.highTop - info.lowTop, 1)
+            local sector = math.floor(((entry.bearing + 11.25) % 360) / 22.5)
+            info.reach[sector] = math.max(info.reach[sector] or 0, entry.distance)
+        end
+        solver.islandCache[name] = info
+        return info
+    end
+
+    function solver.reachAt(info, bearing)
+        local sector = math.floor(((bearing + 11.25) % 360) / 22.5)
+        local reach = info.reach[sector] or 0
+        -- Neighbouring sectors smooth out a ragged coastline.
+        local left = info.reach[(sector + 15) % 16] or reach
+        local right = info.reach[(sector + 1) % 16] or reach
+        return math.max(reach, (reach * 2 + left + right) / 4, 1)
+    end
+
+    local function inBands(value, wanted, bands)
+        local any = false
+        for key in pairs(wanted) do
+            any = true
+            local band = bands[key]
+            if band and value >= band[1] and value <= band[2] then
+                return true
+            end
+        end
+        return not any
+    end
+
+    -- Returns {info, candidates, relaxed, reason}
+    function solver.solveSpot(spot)
+        local info = solver.analyzeIsland(spot.island)
+        if not info then
+            return {reason = "island '" .. tostring(spot.island) .. "' not found in this sea"}
+        end
+        local dirKey = solver.parseDirection(spot.direction)
+            or solver.parseDirection(spot.text)
+        local wantedBearing = dirKey and solver.DIRECTIONS[dirKey]
+        local clue = solver.parseClue(spot.text)
+
+        local function collect(useHeight, useDistance, useGround)
+            local list = {}
+            for _, entry in ipairs(info.parts) do
+                local ok = not entry.blocked
+                if ok and useGround and next(clue.ground) then
+                    ok = false
+                    for ground in pairs(clue.ground) do
+                        if entry.kinds[ground] then
+                            ok = true
+                        end
+                    end
+                end
+                if ok and wantedBearing then
+                    ok = angleGap(entry.bearing, wantedBearing) <= solver.ANGLE_TOLERANCE
+                end
+                if ok and useDistance then
+                    local fraction = entry.distance / solver.reachAt(info, entry.bearing)
+                    entry.fraction = fraction
+                    ok = inBands(fraction, clue.distance, solver.DISTANCE_BANDS)
+                end
+                if ok and useHeight then
+                    ok = inBands(entry.height, clue.height, solver.HEIGHT_BANDS)
+                end
+                if ok then
+                    list[#list + 1] = entry
+                end
+            end
+            return list
+        end
+
+        local candidates = collect(true, true, true)
+        local relaxed = nil
+        for _, step in ipairs({
+            {false, true, true, "height"},
+            {true, true, false, "ground"},
+            {false, true, false, "height+ground"},
+            {false, false, false, "height+distance+ground"},
+        }) do
+            if #candidates > 0 then
+                break
+            end
+            candidates = collect(step[1], step[2], step[3])
+            relaxed = step[4]
+        end
+        return {
+            info = info,
+            candidates = candidates,
+            relaxed = relaxed,
+            direction = dirKey,
+            clue = clue,
+            reason = #candidates == 0 and "no part matches the clues" or nil,
+        }
+    end
+
+    -------------------------------------------------
+    -- SOLVED SPOT MARKERS (green area + studs)
+    -------------------------------------------------
+
+    -- spotMarkers[StringValue] = {text, model, highlight, billboard, label, focus, parts}
+    local spotMarkers = {}
+    local MAX_BOXES = 60
+
+    local function destroySpot(key)
+        local data = spotMarkers[key]
+        if not data then
+            return
+        end
+        for _, field in ipairs({"billboard", "highlight", "model"}) do
+            if data[field] then
+                pcall(function()
+                    data[field]:Destroy()
+                end)
+            end
+        end
+        spotMarkers[key] = nil
+    end
+
+    local function destroyAllSpots()
+        for key in pairs(spotMarkers) do
+            destroySpot(key)
+        end
+    end
+
+    local function createSpot(spot, result)
+        local model = Instance.new("Model")
+        model.Name = "SolarTreasureEstimatedDigArea"
+        markVisual(model)
+
+        -- Draw the best-matching Parts first (closest to the clue's
+        -- direction), capped so huge matches stay cheap.
+        local wanted = result.direction and solver.DIRECTIONS[result.direction]
+        table.sort(result.candidates, function(a, b)
+            local ga = wanted and angleGap(a.bearing, wanted) or 0
+            local gb = wanted and angleGap(b.bearing, wanted) or 0
+            return ga < gb
+        end)
+
+        local sum, weight = Vector3.zero, 0
+        local drawn = {}
+        for index, entry in ipairs(result.candidates) do
+            if index > MAX_BOXES then
+                break
+            end
+            local part = entry.part
+            local box = Instance.new("Part")
+            box.Name = "SolarTreasureArea"
+            box.Anchored = true
+            box.CanCollide = false
+            box.CanTouch = false
+            box.CanQuery = false
+            box.CastShadow = false
+            box.Material = Enum.Material.Neon
+            box.Color = GREEN
+            box.Transparency = 0.5
+            box.Size = part.Size + Vector3.new(0.3, 0.3, 0.3)
+            box.CFrame = part.CFrame
+            box.Parent = model
+            local area = part.Size.X * part.Size.Z
+            sum += part.Position * area
+            weight += area
+            drawn[#drawn + 1] = part.Position
+        end
+        model.Parent = folder
+
+        local focus = weight > 0 and sum / weight or result.info.center
+        local anchor = Instance.new("Part")
+        anchor.Name = "SolarTreasureAnchor"
+        anchor.Anchored = true
+        anchor.CanCollide = false
+        anchor.CanTouch = false
+        anchor.CanQuery = false
+        anchor.Transparency = 1
+        anchor.Size = Vector3.new(1, 1, 1)
+        anchor.Position = focus + Vector3.new(0, 6, 0)
+        anchor.Parent = model
+
+        local highlight = Instance.new("Highlight")
+        highlight.Name = "SolarTreasureChartMarker"
+        markVisual(highlight)
+        highlight.Adornee = model
+        highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        highlight.FillColor = GREEN
+        highlight.OutlineColor = GREEN
+        highlight.FillTransparency = 0.55
+        highlight.OutlineTransparency = 0
+        highlight.Parent = folder
+        if Context.trackHighlight then
+            Context.trackHighlight(highlight)
+        end
+
+        local billboard = Instance.new("BillboardGui")
+        billboard.Name = "SolarTreasureChartInfo"
+        markVisual(billboard)
+        billboard.Adornee = anchor
+        billboard.AlwaysOnTop = true
+        billboard.MaxDistance = 0
+        billboard.Size = UDim2.fromOffset(280, 58)
+        billboard.Parent = Shared.playerGui
+
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Size = UDim2.fromScale(1, 1)
+        label.Font = Enum.Font.GothamBold
+        label.TextColor3 = GREEN
+        label.TextStrokeTransparency = 0.15
+        label.TextSize = 14
+        label.TextWrapped = true
+        label.Parent = billboard
+
+        spotMarkers[spot.value] = {
+            text = spot.text,
+            model = model,
+            highlight = highlight,
+            billboard = billboard,
+            label = label,
+            focus = focus,
+            points = drawn,
+            title = ("TREASURE %d · %s"):format(spot.index, spot.island),
+            relaxed = result.relaxed,
+            count = #result.candidates,
+        }
+    end
+
+    -- Measures where the player stands against a chart clue's island,
+    -- so a found treasure spot can be checked against the bands.
+    function solver.describeHere(spot)
+        local root = getPlayerRoot()
+        local info = solver.analyzeIsland(spot.island)
+        if not root or not info then
+            return "  " .. spot.island .. ": island not found or no character"
+        end
+        local offset = Vector3.new(root.Position.X - info.center.X, 0, root.Position.Z - info.center.Z)
+        local bearing = solver.bearing(offset)
+        local fraction = offset.Magnitude / solver.reachAt(info, bearing)
+        local height = (root.Position.Y - 3 - info.lowTop) / math.max(info.highTop - info.lowTop, 1)
+        local material = "?"
+        local params = RaycastParams.new()
+        params.FilterDescendantsInstances = {Shared.player.Character, folder}
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local hit = workspace:Raycast(root.Position, Vector3.new(0, -20, 0), params)
+        if hit then
+            material = hit.Material.Name .. " (" .. hit.Instance:GetFullName() .. ")"
+        end
+        return ("  Spot %d %s: bearing %.0f° (clue %s), distance %.2f of reach, height %.2f, ground %s")
+            :format(spot.index, spot.island, bearing, tostring(spot.direction), fraction, height, material)
+    end
+
+    -------------------------------------------------
     -- UI
     -------------------------------------------------
 
@@ -242,7 +816,7 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         statusLabel.Parent = section
 
         local scanButton = Instance.new("TextButton")
-        scanButton.Size = UDim2.new(1, -186, 0, 24)
+        scanButton.Size = UDim2.new(1, -262, 0, 24)
         scanButton.Position = UDim2.fromOffset(10, 114)
         scanButton.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
         scanButton.BorderSizePixel = 0
@@ -279,9 +853,9 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         debugBox.Font = Enum.Font.Code
         debugBox.TextSize = 9
         debugBox.TextColor3 = Color3.fromRGB(220, 220, 225)
-        debugBox.Text = "1) Carry the Treasure Chart and press SCAN CHART.\n"
-            .. "2) Press LISTEN 30s, then open/read/use the chart and walk/dig.\n"
-            .. "3) Press COPY and send the text."
+        debugBox.Text = "SCAN CHART: what the solver sees for each spot.\n"
+            .. "HERE: press it standing where a treasure really was (after digging it).\n"
+            .. "Then COPY and send the text."
 
         local listenButton = Instance.new("TextButton")
         listenButton.Size = UDim2.fromOffset(82, 24)
@@ -294,6 +868,18 @@ function ArcaneTreasure.Init(Shared, UI, Context)
         listenButton.TextSize = 9
         listenButton.Parent = section
         Instance.new("UICorner", listenButton).CornerRadius = UDim.new(0, 8)
+
+        local hereButton = Instance.new("TextButton")
+        hereButton.Size = UDim2.fromOffset(66, 24)
+        hereButton.Position = UDim2.new(1, -244, 0, 114)
+        hereButton.BackgroundColor3 = Color3.fromRGB(70, 60, 38)
+        hereButton.BorderSizePixel = 0
+        hereButton.Text = "HERE"
+        hereButton.TextColor3 = Color3.fromRGB(255, 245, 225)
+        hereButton.Font = Enum.Font.GothamBold
+        hereButton.TextSize = 9
+        hereButton.Parent = section
+        Instance.new("UICorner", hereButton).CornerRadius = UDim.new(0, 8)
         debugBox.Parent = section
         Instance.new("UICorner", debugBox).CornerRadius = UDim.new(0, 7)
 
@@ -409,6 +995,62 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             if #getChartTools() == 0 then
                 line("")
                 line("NO TREASURE CHART FOUND in Backpack or Character.")
+            end
+
+            line("")
+            local northVector, northSource = solver.northVector()
+            line(("SOLVER (north = %s from %s):"):format(tostring(northVector), northSource))
+            for _, tool in ipairs(getChartTools()) do
+                for _, spot in ipairs(solver.readChartSpots(tool)) do
+                    line(("  SPOT %d island=%s dir=%s"):format(spot.index, spot.island, spot.direction))
+                    line("    text: " .. spot.text)
+                    local clue = solver.parseClue(spot.text)
+                    local function keys(set)
+                        local list = {}
+                        for key in pairs(set) do
+                            list[#list + 1] = key
+                        end
+                        return #list > 0 and table.concat(list, "/") or "-"
+                    end
+                    line(("    parsed: distance=%s height=%s ground=%s compass=%s"):format(
+                        keys(clue.distance), keys(clue.height), keys(clue.ground),
+                        tostring(solver.parseDirection(spot.direction))))
+                    local models = solver.findIsland(spot.island)
+                    for _, model in ipairs(models) do
+                        line("    island model: " .. model:GetFullName())
+                    end
+                    local ok, result = pcall(solver.solveSpot, spot)
+                    if not ok then
+                        line("    SOLVER ERROR: " .. tostring(result))
+                    elseif result.info then
+                        local info = result.info
+                        line(("    center %.0f, %.0f | ground parts %d | lowest %.0f highest %.0f")
+                            :format(info.center.X, info.center.Z, #info.parts, info.lowTop, info.highTop))
+                        local materials = {}
+                        for _, entry in ipairs(info.parts) do
+                            materials[entry.material] = (materials[entry.material] or 0) + 1
+                        end
+                        local list = {}
+                        for name, count in pairs(materials) do
+                            list[#list + 1] = name .. "=" .. count
+                        end
+                        line("    materials: " .. table.concat(list, ", "))
+                        line(("    candidates %d%s"):format(#result.candidates,
+                            result.relaxed and (" (relaxed " .. result.relaxed .. ")") or ""))
+                        for index, entry in ipairs(result.candidates) do
+                            if index > 12 then
+                                line("    ...")
+                                break
+                            end
+                            line(("      %s %s @ %.0f, %.0f, %.0f bearing %.0f frac %.2f h %.2f"):format(
+                                entry.part.Name, entry.material, entry.part.Position.X,
+                                entry.part.Position.Y, entry.part.Position.Z, entry.bearing,
+                                entry.fraction or -1, entry.height))
+                        end
+                    else
+                        line("    " .. tostring(result.reason))
+                    end
+                end
             end
 
             line("")
@@ -831,6 +1473,25 @@ function ArcaneTreasure.Init(Shared, UI, Context)
             end)
         end)
 
+        local hereLines = {}
+        hereButton.Activated:Connect(function()
+            task.spawn(function()
+                local root = getPlayerRoot()
+                hereLines[#hereLines + 1] = ("HERE #%d at %.1f, %.1f, %.1f"):format(#hereLines + 1,
+                    root and root.Position.X or 0, root and root.Position.Y or 0,
+                    root and root.Position.Z or 0)
+                for _, tool in ipairs(getChartTools()) do
+                    for _, spot in ipairs(solver.readChartSpots(tool)) do
+                        local ok, text = pcall(solver.describeHere, spot)
+                        hereLines[#hereLines + 1] = ok and text or ("  error " .. tostring(text))
+                    end
+                end
+                local hereText = table.concat(hereLines, "\n")
+                lastText = (scanText ~= "" and (scanText .. "\n\n") or "") .. hereText
+                debugBox.Text = #lastText > 150000 and lastText:sub(-150000) or lastText
+            end)
+        end)
+
         copyButton.Activated:Connect(function()
             local success = false
             if type(setclipboard) == "function" then
@@ -857,68 +1518,130 @@ function ArcaneTreasure.Init(Shared, UI, Context)
     -- UPDATE LOOP
     -------------------------------------------------
 
+    local function updateSpotLabels(root)
+        for _, data in pairs(spotMarkers) do
+            local nearest
+            if root then
+                for _, point in ipairs(data.points) do
+                    local distance = (root.Position - point).Magnitude
+                    if not nearest or distance < nearest then
+                        nearest = distance
+                    end
+                end
+                nearest = nearest or (root.Position - data.focus).Magnitude
+            end
+            data.label.Text = ("%s\n%s studs%s"):format(
+                data.title,
+                nearest and tostring(math.floor(nearest)) or "?",
+                data.relaxed and ("\n(wide area: " .. data.relaxed .. " relaxed)") or "")
+        end
+    end
+
+    -- Spots that could not be solved are retried every 10 seconds.
+    local failedSpots = setmetatable({}, {__mode = "k"})
+
     task.spawn(function()
         while isSessionActive() do
             task.wait(0.5)
 
             if not Config.ArcaneTreasureChartESP then
                 destroyAllMarkers()
+                destroyAllSpots()
             else
                 local tools = getChartTools()
-                local current = {}
+                local currentTools, currentSpots = {}, {}
+                local root = getPlayerRoot()
+                local exactCount, spotCount, problems = 0, 0, {}
+
                 for _, tool in ipairs(tools) do
-                    current[tool] = true
+                    currentTools[tool] = true
+                    local ok, target = pcall(findChartTarget, tool)
+                    target = ok and target or nil
+                    if target then
+                        -- Sea Charts point straight at their structure.
+                        exactCount += 1
+                        local data = markers[tool]
+                        if not data then
+                            pcall(createMarker, tool, target)
+                            data = markers[tool]
+                        end
+                        if data then
+                            local distance = root
+                                and math.floor((root.Position - target.position).Magnitude)
+                            data.label.Text = ("%s\n%s studs"):format(
+                                tool.Name, distance and tostring(distance) or "?")
+                        end
+                    else
+                        destroyMarker(tool)
+                        for _, spot in ipairs(solver.readChartSpots(tool)) do
+                            currentSpots[spot.value] = true
+                            local data = spotMarkers[spot.value]
+                            if data and data.text ~= spot.text then
+                                destroySpot(spot.value)
+                                data = nil
+                            end
+                            local failed = failedSpots[spot.value]
+                            if failed and (failed.text ~= spot.text or os.clock() - failed.at > 10) then
+                                failedSpots[spot.value] = nil
+                                failed = nil
+                            end
+                            if not data and failed then
+                                problems[#problems + 1] = failed.message
+                            elseif not data then
+                                local solved, result = pcall(solver.solveSpot, spot)
+                                if solved and result and result.candidates
+                                    and #result.candidates > 0 then
+                                    pcall(createSpot, spot, result)
+                                else
+                                    local message = ("%d %s: %s"):format(spot.index,
+                                        spot.island, solved and result and result.reason
+                                            or tostring(result))
+                                    failedSpots[spot.value] = {
+                                        text = spot.text, at = os.clock(), message = message,
+                                    }
+                                    problems[#problems + 1] = message
+                                end
+                            end
+                            if spotMarkers[spot.value] then
+                                spotCount += 1
+                            end
+                        end
+                    end
                 end
+
                 for tool in pairs(markers) do
-                    if not current[tool] then
+                    if not currentTools[tool] then
                         destroyMarker(tool)
                     end
                 end
+                for key in pairs(spotMarkers) do
+                    if not currentSpots[key] then
+                        destroySpot(key)
+                    end
+                end
+                updateSpotLabels(root)
 
                 if #tools == 0 then
                     setStatus("Chart: no Treasure Chart in your backpack.")
                 else
-                    local root = getPlayerRoot()
-                    local found = 0
-                    for _, tool in ipairs(tools) do
-                        local ok, target = pcall(findChartTarget, tool)
-                        target = ok and target or nil
-                        if target then
-                            found += 1
-                            local data = markers[tool]
-                            if data and target.part and data.zone.CFrame ~= target.part.CFrame then
-                                destroyMarker(tool)
-                                data = nil
-                            end
-                            if not data then
-                                pcall(createMarker, tool, target)
-                                data = markers[tool]
-                            end
-                            if data then
-                                local distance = root
-                                    and math.floor((root.Position - target.position).Magnitude)
-                                data.label.Text = ("TREASURE\n%s studs"):format(
-                                    distance and tostring(distance) or "?")
-                            end
-                        else
-                            destroyMarker(tool)
-                        end
+                    local text = ("Chart: %d treasure area(s) in green"):format(spotCount)
+                    if exactCount > 0 then
+                        text ..= (", %d sea chart spot(s)"):format(exactCount)
                     end
-
-                    if found > 0 then
-                        setStatus(("Chart: %d treasure spot(s) marked in green."):format(found))
-                    else
-                        setStatus("Chart: this chart has no exact location data. "
-                            .. "Press SCAN CHART and send the result.")
+                    if #problems > 0 then
+                        text ..= ". Not found: " .. table.concat(problems, "; ")
                     end
+                    setStatus(text)
                 end
             end
         end
         destroyAllMarkers()
+        destroyAllSpots()
     end)
 
     Context.registerCleanup(function()
         destroyAllMarkers()
+        destroyAllSpots()
         pcall(function()
             folder:Destroy()
         end)
