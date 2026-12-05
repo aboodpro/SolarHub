@@ -875,7 +875,8 @@ task.spawn(function()
                 or fileName == "ArcaneMisc.lua"
                 or fileName == "ArcaneFarming.lua"
                 or fileName == "ArcaneTools.lua"
-                or fileName == "ArcaneWanted.lua") then
+                or fileName == "ArcaneWanted.lua"
+                or fileName == "ArcaneTreasure.lua") then
             url = "https://raw.githubusercontent.com/aboodpro/SolarHub/"
                 .. ARCANE_SOURCE_REF
                 .. "/"
@@ -924,6 +925,7 @@ task.spawn(function()
             "ArcaneFarming.lua",
             "ArcaneTools.lua",
             "ArcaneWanted.lua",
+            "ArcaneTreasure.lua",
         }
     elseif allowedGame.Name == "Murder Mystery 2" then
         moduleLoadOrder = {
@@ -1064,6 +1066,7 @@ task.spawn(function()
                 ArcaneBossESP = false,
                 ArcaneWantedCriminalESP = false,
                 ArcaneWantedCriminalNotify = true,
+                ArcaneTreasureChartESP = false,
                 SolarDeveloperMode = false,
             },
             IsArcaneOdyssey = true,
@@ -1253,6 +1256,7 @@ task.spawn(function()
             local ArcaneFarmingModule = compiled.ArcaneFarming()
             local ArcaneToolsModule = compiled.ArcaneTools()
             local ArcaneWantedModule = compiled.ArcaneWanted()
+            local ArcaneTreasureModule = compiled.ArcaneTreasure()
 
             -- Feature module chunks return module tables directly.
             -- Do not call ArcaneMiscModule/ArcaneFarmingModule as functions.
@@ -1261,6 +1265,7 @@ task.spawn(function()
                 Farming = ArcaneFarmingModule,
                 Tools = ArcaneToolsModule,
                 Wanted = ArcaneWantedModule,
+                Treasure = ArcaneTreasureModule,
             })
         end)
 

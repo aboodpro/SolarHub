@@ -15,6 +15,7 @@ on:
       - "ArcaneFarming.lua"
       - "ArcaneTools.lua"
       - "ArcaneWanted.lua"
+      - "ArcaneTreasure.lua"
       - "UI.lua"
       - "MurderMystery2.lua"
 
